@@ -1,0 +1,345 @@
+"""The backend-agnostic judging loop.
+
+Implements the same verdict semantics as the original isolate-only judge:
+batch output comparison (whitespace-normalised per line), batch graders,
+interactive graders and subtask dependency skipping.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from pathlib import Path
+from typing import List, Optional, Union
+
+from .execution.base import (
+    Backend,
+    CompilationError,
+    CompilerUnavailableError,
+)
+from .models import (
+    JudgeRequest,
+    SourceFile,
+    TaskType,
+    TestCase,
+    TestCaseResult,
+)
+from .settings import Settings
+from .test_case_manager import TestCaseManager
+from .test_cases import TestCaseStore, TestCasesNotFound
+from .verdict import Verdict
+
+logger = logging.getLogger(__name__)
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+
+
+class JudgeDeadlineExceeded(Exception):
+    """The per-submission time budget was exhausted."""
+
+
+def normalize_output(text: str) -> str:
+    if not text.endswith("\n"):
+        text += "\n"
+    return "".join(line.rstrip() + "\n" for line in text.split("\n"))
+
+
+def _required_case_budget(task_info, has_batch_grader: bool, settings: Settings) -> float:
+    """Worst-case time one test case can consume (submission + grader)."""
+    if task_info.time_limit:
+        submission = 2.0 * float(task_info.time_limit) + 1.0
+    else:
+        submission = float(settings.default_wall_limit or 30.0)
+    if has_batch_grader:
+        submission += 2.0 * float(settings.grader_time_limit) + 1.0
+    return max(1.0, submission)
+
+
+def evaluate(
+    judge_request: JudgeRequest,
+    backend: Backend,
+    settings: Settings,
+    deadline: Optional[float] = None,
+    store: Optional[TestCaseStore] = None,
+) -> Union[Verdict, List[TestCaseResult]]:
+    try:
+        return _evaluate(judge_request, backend, settings, deadline, store)
+    except JudgeDeadlineExceeded:
+        logger.error("judging exceeded the time budget; reporting System Error")
+        return Verdict.SE
+    except TestCasesNotFound as exc:
+        logger.error("test cases unavailable: %s", exc)
+        return Verdict.SE
+    except Exception as exc:
+        logger.exception("unexpected error while judging: %s", exc)
+        return Verdict.SE
+
+
+def _evaluate(
+    judge_request: JudgeRequest,
+    backend: Backend,
+    settings: Settings,
+    deadline: Optional[float],
+    store: Optional[TestCaseStore],
+) -> Union[Verdict, List[TestCaseResult]]:
+    start_time = time.perf_counter()
+    task_info = judge_request.task_info
+    submission = judge_request.submission
+    task_type = judge_request.task_type
+
+    has_batch_grader = task_type == TaskType.BATCH and bool(task_info.grader)
+    is_interactive = task_type == TaskType.INTERACTIVE
+    if is_interactive and not task_info.grader:
+        raise ValueError("Missing grader for interactive tasks")
+
+    # ---- compile the submission -----------------------------------------
+    submission_box = backend.create_box()
+    secret_key: Optional[str] = None
+    try:
+        if task_type == TaskType.BATCH:
+            run_args = backend.prepare(
+                submission_box,
+                submission.language,
+                "code",
+                [SourceFile("submission", submission.source_code)],
+            )
+        elif is_interactive:
+            if task_info.grader_source_code is None:
+                raise ValueError("interactive task without grader source code")
+            secret_key = str(uuid.uuid4())
+            template = (
+                PACKAGE_DIR / "templates" / "interactive_runner_cpp.in"
+            ).read_text(encoding="utf-8")
+            runner_source = template.replace(
+                "%secret_key_constant%", f'"{secret_key}"'
+            )
+            run_args = backend.prepare(
+                submission_box,
+                submission.language,
+                "code",
+                [
+                    SourceFile("submission", submission.source_code),
+                    SourceFile("grader", task_info.grader_source_code),
+                    SourceFile("runner", runner_source),
+                ],
+            )
+        else:
+            raise NotImplementedError(f"unsupported task type: {task_type}")
+    except CompilationError:
+        return Verdict.CE
+    except CompilerUnavailableError as exc:
+        logger.error("submission could not be compiled: %s", exc)
+        return Verdict.SE
+    except NotImplementedError as exc:
+        logger.error("submission could not be compiled: %s", exc)
+        return Verdict.SE
+
+    # ---- compile the batch grader ---------------------------------------
+    grader_box = None
+    grader_run_args: List[str] = []
+    if has_batch_grader:
+        if task_info.grader_source_code is None or task_info.grader_language is None:
+            logger.error("grader is enabled but its source or language is missing")
+            return Verdict.SE
+        grader_box = backend.create_box()
+        try:
+            grader_run_args = backend.prepare(
+                grader_box,
+                task_info.grader_language,
+                "grader",
+                [SourceFile("batch_grader", task_info.grader_source_code)],
+            )
+        except (CompilationError, CompilerUnavailableError, NotImplementedError) as exc:
+            logger.error("grader compilation failed: %s", exc)
+            return Verdict.SE
+
+    # ---- run every test case --------------------------------------------
+    logger.info("judging submission %s for task %s", submission.id, task_info.task_id)
+    test_case_results: List[TestCaseResult] = []
+    store = store or TestCaseStore(settings)
+    reverse_dependencies: dict = {}
+    if task_info.dependencies:
+        for st, dependencies in task_info.dependencies.items():
+            for future_st in dependencies:
+                reverse_dependencies.setdefault(int(future_st), []).append(int(st))
+
+    test_cases_generator = TestCaseManager.iter_test_cases(task_info, store)
+    try:
+        test_case = next(test_cases_generator)
+        while True:
+            if deadline is not None and not test_case.skip:
+                remaining = deadline - time.monotonic()
+                # Make sure this test case (and its grader run, if any) fits in
+                # what is left of the submission budget; otherwise report SE
+                # instead of being killed mid-way by the platform timeout.
+                required = _required_case_budget(
+                    task_info, has_batch_grader, settings
+                )
+                if remaining < required:
+                    raise JudgeDeadlineExceeded()
+
+            if test_case.skip:
+                test_case_result = TestCaseResult(
+                    subtask=test_case.subtask,
+                    test_case=test_case.test_case,
+                    verdict=Verdict.SK,
+                    score=0.0,
+                    time_used=0.0,
+                    memory_used=0.0,
+                )
+            else:
+                outcome = _judge_case(
+                    test_case=test_case,
+                    task_info=task_info,
+                    backend=backend,
+                    submission_box=submission_box,
+                    run_args=run_args,
+                    grader_box=grader_box,
+                    grader_run_args=grader_run_args,
+                    has_batch_grader=has_batch_grader,
+                    secret_key=secret_key,
+                    settings=settings,
+                )
+                if isinstance(outcome, Verdict):
+                    return outcome
+                test_case_result = outcome
+
+            test_case_results.append(test_case_result)
+            send_value = None
+            if (
+                test_case_result.verdict != Verdict.AC
+                and test_case_result.verdict != Verdict.PS
+                and test_case.subtask in reverse_dependencies
+            ):
+                send_value = reverse_dependencies.pop(test_case.subtask)
+            test_case = test_cases_generator.send(send_value)
+    except StopIteration:
+        pass
+
+    end_time = time.perf_counter()
+    logger.info(
+        "submission %s finished: %d test cases in %.4fs",
+        submission.id,
+        len(test_case_results),
+        end_time - start_time,
+    )
+    return test_case_results
+
+
+def _judge_case(
+    test_case: TestCase,
+    task_info,
+    backend: Backend,
+    submission_box,
+    run_args: List[str],
+    grader_box,
+    grader_run_args: List[str],
+    has_batch_grader: bool,
+    secret_key: Optional[str],
+    settings: Settings,
+) -> Union[TestCaseResult, Verdict]:
+    case_input = test_case.input
+    if not case_input.endswith("\n"):
+        case_input += "\n"  # ensures input has trailing \n
+
+    run = backend.run(
+        submission_box,
+        run_args,
+        case_input,
+        task_info.time_limit,
+        task_info.memory_limit,
+    )
+
+    status = run.status
+    if status == "OK":
+        verdict = Verdict.AC
+    elif status == "TO":
+        verdict = Verdict.TLE
+    elif status in ("RE", "SG"):
+        verdict = Verdict.RE
+    elif status == "SK":
+        verdict = Verdict.SK
+    else:
+        logger.error(
+            "sandbox failed while running test case %s.%s: %s",
+            test_case.subtask,
+            test_case.test_case,
+            run.message,
+        )
+        return Verdict.SE
+
+    test_case_result = TestCaseResult(
+        subtask=test_case.subtask,
+        test_case=test_case.test_case,
+        verdict=verdict,
+        score=0.0,
+        time_used=min(float(run.time), float(task_info.time_limit)),
+        memory_used=run.max_rss_kb / 1024.0,
+    )
+
+    if verdict != Verdict.AC:
+        return test_case_result
+
+    output = normalize_output(run.stdout)
+
+    if task_info.grader:
+        if has_batch_grader:
+            input_lines_count = case_input.count("\n")
+            output_lines_count = output.count("\n")
+            grader_input = (
+                f"{input_lines_count}\n"
+                + case_input  # including trailing \n
+                + f"{output_lines_count}\n"
+                + output
+            )
+            grader_proc = backend.run(
+                grader_box,
+                grader_run_args,
+                grader_input,
+                settings.grader_time_limit,
+                settings.grader_memory_limit,
+            )
+            if grader_proc.status != "OK":
+                logger.error(
+                    "grader failed: status=%s message=%s",
+                    grader_proc.status,
+                    grader_proc.message,
+                )
+                return Verdict.SE
+            grader_output = grader_proc.stdout.strip()
+        else:
+            raw_grader_output = output.strip().splitlines()
+            if len(raw_grader_output) != 2:
+                return Verdict.SV
+            returned_secret, grader_output = raw_grader_output
+            if returned_secret != secret_key:
+                return Verdict.SV
+
+        if grader_output == "AC":
+            test_case_result.verdict = Verdict.AC
+            test_case_result.score = 100.0
+        elif grader_output == "WA":
+            test_case_result.verdict = Verdict.WA
+            test_case_result.score = 0.0
+        else:  # Assume it is PS
+            try:
+                verdict_token, score_token = grader_output.split(maxsplit=1)
+                assert verdict_token == "PS"
+                value = float(score_token)
+                assert 0 <= value <= 100
+                test_case_result.verdict = Verdict.PS
+                test_case_result.score = value
+            except (ValueError, AssertionError):
+                logger.error("grader output error: %r", grader_output[:200])
+                return Verdict.SE
+    else:
+        target_output = normalize_output(test_case.output or "")
+        if output == target_output:
+            test_case_result.verdict = Verdict.AC
+            test_case_result.score = 100.0
+        else:
+            test_case_result.verdict = Verdict.WA
+            test_case_result.score = 0.0
+
+    return test_case_result

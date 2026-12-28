@@ -1,0 +1,8 @@
+# Core runtime dependencies (native / Docker deployments).
+# requirements.txt (used by Vercel) repeats these plus the serverless extras.
+fastapi>=0.115.0
+pydantic>=2.7.0
+requests>=2.25.1
+uvicorn>=0.30.0
+# Needed by uvicorn's YAML log_config (log_conf.yml) in native/queue mode.
+pyyaml>=6.0

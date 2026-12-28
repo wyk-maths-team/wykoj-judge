@@ -32,7 +32,12 @@ int main() {
         return 1;
     }
 
-    if (freopen("/dev/null", "w", stdout) == nullptr) {
+#ifdef _WIN32
+    const char* null_device = "NUL";  // allow running the judge natively on Windows
+#else
+    const char* null_device = "/dev/null";
+#endif
+    if (freopen(null_device, "w", stdout) == nullptr) {
         close(stdout_copy);
         return 1;
     }

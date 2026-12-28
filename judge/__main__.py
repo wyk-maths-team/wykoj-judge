@@ -1,121 +1,59 @@
-import json
+"""Native entry point: HTTP server plus a pool of judging worker processes."""
+
+from __future__ import annotations
+
 import logging
 import multiprocessing
 import os
-import shutil
-import subprocess
-import sys
-import threading
-from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI, Header
 
-import judge.constants as constants
-
-from .common import pending_shutdown, session
+from .common import pending_shutdown
 from .judge_manager import JudgeManager
-from .models import JudgeRequest
+from .server import create_app
+from .settings import load_settings, set_settings
 
-if len(sys.argv) >= 2:
-    constants.DEBUG = True
-
-logging.basicConfig(
-    level=logging.DEBUG if constants.DEBUG else logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler("debug.log")
-    ],
-    force=True
-)
-logger = logging.getLogger(__name__)
-
-app = FastAPI()
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-@app.get('/ping')
-def ping():
-    return {'success': True}
+def main() -> None:
+    settings = load_settings()
+    if settings.mode == "auto":
+        settings.mode = "queue"
+    set_settings(settings)
 
-
-def update_test_cases():
-    env = os.environ.copy()
-    github_token = constants.CONFIG.get('GITHUB_TOKEN')
-    if github_token:
-        # Authenticates git's https://github.com/... requests with this
-        # token, scoped only to this subprocess call (never written to
-        # disk, e.g. no ~/.git-credentials or .git/config change).
-        env['GIT_CONFIG_COUNT'] = '1'
-        env['GIT_CONFIG_KEY_0'] = f'url.https://{github_token}@github.com/.insteadOf'
-        env['GIT_CONFIG_VALUE_0'] = 'https://github.com/'
-
-    proc = subprocess.run(
-        ['git', 'submodule', 'foreach', 'git', 'pull', 'origin', 'master'],
-        capture_output=True,
-        env=env
-    )
-    output = proc.stdout.decode() + proc.stderr.decode()
-    if proc.returncode != 0:
-        logger.error(f"[GitHub] Failed to update test cases\n{output}")
-    else:
-        logger.info(f"[GitHub] Updated test cases\n{output}")
-
-
-@app.post("/pull_test_cases")
-def pull_test_cases(x_auth_token: Optional[str] = Header(None)):
-    if x_auth_token != constants.CONFIG['SECRET_KEY']:
-        return {'success': False}
-
-    thread = threading.Thread(target=update_test_cases)
-    thread.start()
-    return {'success': True}
-
-
-@app.post('/judge')
-def judge_solution(judge_request: JudgeRequest, x_auth_token: Optional[str] = Header(None)):
-    if x_auth_token != constants.CONFIG['SECRET_KEY']:
-        return {'success': False}
-
-    JudgeManager.judge_queue.put(judge_request)
-    return {'success': True}
-
-
-def main():
-    with open('config.json') as f:
-        constants.CONFIG = json.load(f)
-
-    session.headers['X-Auth-Token'] = constants.CONFIG['SECRET_KEY']
-
-    if not os.path.exists('run'):
-        os.mkdir('run')
-
-    thread = threading.Thread(target=update_test_cases)
-    thread.start()
-
-    # Created here (not as a JudgeManager class attribute) and passed
-    # explicitly to each worker process so it works with both the
-    # "fork" (Linux) and "spawn" (macOS default) start methods.
-    JudgeManager.judge_queue = multiprocessing.JoinableQueue()
+    os.makedirs(settings.work_directory(), exist_ok=True)
+    app = create_app(settings)
 
     processes = []
-    for i in range(constants.MAX_PROCESS_NO):
-        process = multiprocessing.Process(
-            target=JudgeManager.judge_worker,
-            args=(i, JudgeManager.judge_queue)
+    if settings.effective_mode() == "queue":
+        # Created here (not as a JudgeManager class attribute) and passed
+        # explicitly to each worker process so it works with both the
+        # "fork" (Linux) and "spawn" (macOS) start methods.
+        JudgeManager.judge_queue = multiprocessing.JoinableQueue()
+        for i in range(max(1, settings.max_processes)):
+            process = multiprocessing.Process(
+                target=JudgeManager.judge_worker,
+                args=(i, JudgeManager.judge_queue),
+            )
+            process.start()
+            processes.append(process)
+
+    log_conf = os.path.join(REPO_ROOT, "log_conf.yml")
+    try:
+        uvicorn.run(
+            app,
+            port=settings.port,
+            host="0.0.0.0",
+            log_config=log_conf if os.path.isfile(log_conf) else None,
         )
-        process.start()
-        processes.append(process)
-
-    uvicorn.run(app, port=constants.PORT, host='0.0.0.0', log_config='log_conf.yml')
-
-    pending_shutdown.set()
-    logger.info('Waiting for all queued submissions to finish judging')
-    for process in processes:
-        process.join()
-
-    shutil.rmtree("run")
+    finally:
+        pending_shutdown.set()
+        logger = logging.getLogger(__name__)
+        logger.info("Waiting for all queued submissions to finish judging")
+        for process in processes:
+            process.join()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

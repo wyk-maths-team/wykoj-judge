@@ -1,13 +1,13 @@
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Literal
 from enum import Enum
+from typing import Optional, List, Dict
 
 from pydantic import BaseModel
 
 from .language import Language
 from .verdict import Verdict
 
-# FastAPI models
+# FastAPI models (wire format shared with the wykoj frontend)
 
 
 class Submission(BaseModel):
@@ -23,14 +23,14 @@ class TaskInfo(BaseModel):
     grader: bool  # if uses grader
     grader_source_code: Optional[str] = None
     grader_language: Optional[Language] = None
-    dependencies: Dict[str, List[str]] = None
-    
-    
+    dependencies: Optional[Dict[str, List[str]]] = None
+
+
 class TaskType(str, Enum):
     BATCH = "BATCH"
     INTERACTIVE = "INTERACTIVE"
-    
-    
+
+
 @dataclass
 class SourceFile:
     filename: str
@@ -68,8 +68,8 @@ class TestCaseResult:
         return {
             "subtask": self.subtask,
             "test_case": self.test_case,
-            "verdict": self.verdict,
+            "verdict": self.verdict.value if isinstance(self.verdict, Verdict) else self.verdict,
             "score": self.score,
             "time_used": self.time_used,
-            "memory_used": self.memory_used
+            "memory_used": self.memory_used,
         }

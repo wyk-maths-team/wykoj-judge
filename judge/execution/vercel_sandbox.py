@@ -1,0 +1,266 @@
+"""Vercel Sandbox backend: real isolation for untrusted code on Vercel.
+
+Each submission gets its own Firecracker microVM created through the Vercel
+Sandbox SDK.  The submission and grader are compiled *inside* the sandbox and
+run there with resource limits; only test inputs are shipped in, expected
+outputs never leave the judge process.
+
+Requires the ``vercel-sandbox`` package and Vercel credentials (the Python
+runtime on Vercel supplies request-scoped OIDC credentials automatically).
+Compiled languages need an image/snapshot that contains the compilers; set
+``VERCEL_SANDBOX_SNAPSHOT_ID`` or ``VERCEL_SANDBOX_IMAGE``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import posixpath
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from .. import extensions
+from ..language import Language
+from ..models import SourceFile
+from ..settings import Settings
+from . import commands
+from .base import (
+    Backend,
+    BoxHandle,
+    CompilationError,
+    CompilerUnavailableError,
+    ExecutionResult,
+    JudgeCleanupError,
+)
+from .common import parse_runner_result, wall_limit_for
+
+logger = logging.getLogger(__name__)
+
+RUNNER_PATH = str(Path(__file__).resolve().parent / "runner.py")
+ROOT = "/tmp/wykoj-judge"
+COMPILE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+class VercelSandboxBackend(Backend):
+    name = "vercel-sandbox"
+
+    def __init__(self, settings: Settings):
+        try:
+            from vercel.sandbox import NetworkPolicy, SnapshotSource
+            from vercel.sandbox import sync as sandbox_sync
+        except Exception as exc:  # pragma: no cover - depends on deployment
+            raise CompilerUnavailableError(
+                f"the vercel-sandbox SDK is not installed: {exc}"
+            )
+        self.settings = settings
+        self._sandbox_sync = sandbox_sync
+        self._NetworkPolicy = NetworkPolicy
+        self._SnapshotSource = SnapshotSource
+        self._ctx = None
+        self._box = None
+        self._boxes: List[BoxHandle] = []
+        self._counter = 0
+        self._python: Optional[str] = None
+        self._found: Dict[str, str] = {}
+        self._start()
+
+    # -- sandbox lifecycle -------------------------------------------------
+
+    def _start(self) -> None:
+        kwargs = {"network_policy": self._NetworkPolicy.deny_all()}
+        if self.settings.vercel_sandbox_snapshot_id:
+            kwargs["source"] = self._SnapshotSource(
+                snapshot_id=self.settings.vercel_sandbox_snapshot_id
+            )
+        elif self.settings.vercel_sandbox_image:
+            kwargs["image"] = self.settings.vercel_sandbox_image
+        timeout = self.settings.vercel_sandbox_timeout or (
+            self.settings.max_job_seconds + 90.0
+        )
+        kwargs["execution_time_limit"] = float(timeout)
+
+        self._ctx = self._sandbox_sync.create_sandbox(**kwargs)
+        self._box = self._ctx.__enter__()
+        self._box.fs.mkdir(ROOT, recursive=True)
+        runner_src = Path(RUNNER_PATH).read_text(encoding="utf-8")
+        self._box.fs.write_text(posixpath.join(ROOT, "runner.py"), runner_src)
+
+        probe = (
+            "for c in python3 python gcc g++ clang cc c++ ocamlopt zig; do "
+            "p=$(command -v $c 2>/dev/null) || continue; echo \"$c=$p\"; done"
+        )
+        try:
+            res = self._box.run_command(
+                "sh", ["-c", probe], capture_output=True, kill_after=30
+            )
+            output = (res.stdout or b"").decode("utf-8", "replace")
+            for line in output.splitlines():
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    self._found[key.strip()] = value.strip()
+        except Exception as exc:  # pragma: no cover - network/SDK dependent
+            logger.warning("sandbox toolchain probe failed: %s", exc)
+        self._python = self._found.get("python3") or self._found.get("python")
+
+    def close(self) -> None:
+        ctx, self._ctx = self._ctx, None
+        self._box = None
+        if ctx is None:
+            return
+        try:
+            ctx.__exit__(None, None, None)
+        except Exception as exc:  # pragma: no cover - network/SDK dependent
+            raise JudgeCleanupError(f"failed to clean up sandbox: {exc}")
+
+    # -- boxes -------------------------------------------------------------
+
+    def create_box(self) -> BoxHandle:
+        box = BoxHandle(
+            id=self._counter,
+            workdir=posixpath.join(ROOT, f"box{self._counter}"),
+            meta={"created": False},
+        )
+        self._counter += 1
+        self._boxes.append(box)
+        return box
+
+    # -- compilation -------------------------------------------------------
+
+    def _sandbox_compiler(self, language: Language) -> Optional[List[str]]:
+        if language == Language.cpp:
+            order = (("g++", []), ("clang++", []), ("c++", []), ("zig", ["c++"]))
+        elif language == Language.c:
+            order = (("gcc", []), ("clang", []), ("cc", []), ("zig", ["cc"]))
+        elif language == Language.ocaml:
+            order = (("ocamlopt", []),)
+        else:
+            return None
+        for name, extra in order:
+            path = self._found.get(name)
+            if path:
+                return [path, *extra]
+        return None
+
+    def prepare(
+        self,
+        box: BoxHandle,
+        language: Language,
+        base_name: str,
+        source_files: List[SourceFile],
+    ) -> List[str]:
+        ext = extensions.file_extensions.get(language)
+        if ext is None:
+            raise NotImplementedError(f"unsupported language: {language}")
+        if self._box is None:
+            raise CompilerUnavailableError("the sandbox is not running")
+
+        box.workdir = box.workdir or posixpath.join(ROOT, f"box{box.id}")
+        self._box.fs.mkdir(box.workdir, recursive=True)
+        box.meta["created"] = True
+
+        names: List[str] = []
+        for src in source_files:
+            path = posixpath.join(box.workdir, f"{base_name}_{src.filename}.{ext}")
+            self._box.fs.write_text(path, src.code)
+            names.append(path)
+
+        if language == Language.py:
+            if len(names) > 1:
+                raise NotImplementedError("Python does not support non-batch tasks")
+            if not self._python:
+                raise CompilerUnavailableError("no Python interpreter in the sandbox")
+            return [self._python, names[0]]
+
+        compiler = self._sandbox_compiler(language)
+        if compiler is None:
+            raise CompilerUnavailableError(
+                f"no compiler for {language.value!r} inside the sandbox; set "
+                "VERCEL_SANDBOX_SNAPSHOT_ID or VERCEL_SANDBOX_IMAGE to an image "
+                "that ships gcc/g++/ocamlopt"
+            )
+
+        executable = posixpath.join(box.workdir, "program")
+        shim_dir = None
+        if language in (Language.c, Language.cpp) and commands.is_zig(compiler):
+            shim_dir = posixpath.join(box.workdir, "include", "bits")
+            self._box.fs.mkdir(shim_dir, recursive=True)
+            self._box.fs.write_text(
+                posixpath.join(shim_dir, "stdc++.h"), commands.BITS_STDCPP_SHIM
+            )
+            shim_dir = posixpath.join(box.workdir, "include")
+
+        argv = commands.compile_argv(language.value, compiler, names, executable, shim_dir)
+        cache = posixpath.join(ROOT, "zig-cache")
+        try:
+            proc = self._box.run_command(
+                argv[0],
+                argv[1:],
+                cwd=box.workdir,
+                env={
+                    "HOME": box.workdir,
+                    "TMPDIR": box.workdir,
+                    "PATH": COMPILE_PATH,
+                    "ZIG_GLOBAL_CACHE_DIR": cache,
+                    "ZIG_LOCAL_CACHE_DIR": cache,
+                },
+                capture_output=True,
+                kill_after=self.settings.compile_timeout,
+            )
+        except Exception as exc:
+            raise CompilerUnavailableError(f"compiler could not run: {exc}")
+
+        if proc.returncode != 0:
+            stderr = (proc.stderr or b"").decode("utf-8", "replace")
+            logger.error(
+                "sandbox compilation failed (%s):\n%s", " ".join(argv), stderr[-4000:]
+            )
+            raise CompilationError(stderr[-4000:] or "compilation failed")
+        return [executable]
+
+    # -- execution ---------------------------------------------------------
+
+    def run(
+        self,
+        box: BoxHandle,
+        argv: List[str],
+        stdin_text: str,
+        time_limit: Optional[float] = None,
+        memory_limit: Optional[int] = None,
+    ) -> ExecutionResult:
+        if self._box is None:
+            return ExecutionResult(status="XX", message="the sandbox is not running")
+        if not self._python:
+            return ExecutionResult(status="XX", message="no Python interpreter in the sandbox")
+
+        wall_limit = wall_limit_for(time_limit, self.settings)
+        spec = json.dumps(
+            {
+                "argv": list(argv),
+                "cwd": box.workdir,
+                "time_limit": time_limit,
+                "memory_limit_mb": memory_limit,
+                "wall_limit": wall_limit,
+                "max_output": self.settings.max_output_bytes,
+            }
+        )
+        try:
+            proc = self._box.run_command(
+                self._python,
+                [posixpath.join(ROOT, "runner.py")],
+                cwd=box.workdir,
+                env={"WYKOJ_RUN_SPEC": spec, "PATH": COMPILE_PATH},
+                input=stdin_text.encode("utf-8"),
+                capture_output=True,
+                kill_after=wall_limit + 15.0,
+            )
+        except Exception as exc:
+            logger.error("sandbox execution failed: %s", exc)
+            return ExecutionResult(status="XX", message=f"sandbox execution failed: {exc}")
+        return parse_runner_result(proc.stdout or b"", proc.stderr or b"")
+
+    # -- cleanup -----------------------------------------------------------
+
+    def cleanup(self, box: BoxHandle) -> None:
+        # Dropping the entire sandbox in close() is cheaper and safer than
+        # running commands against a sandbox that may already be unhealthy.
+        return

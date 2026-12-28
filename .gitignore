@@ -1,9 +1,13 @@
 .env/
+.env
 .idea/
 __pycache__/
+*.pyc
 isolate/
 run/
 nohup.out
 config.json
 *.log
+.venv/
+.vercel/
 

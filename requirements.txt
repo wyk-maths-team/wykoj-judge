@@ -1,6 +1,16 @@
-cachetools>=4.2.2
-fastapi[all]>=0.65.2
-ijson>=3.1.4
-pydantic>=1.8.2
+# Vercel installs this file.  Docker/native installs use requirements-core.txt.
+# HTTP API + models
+fastapi>=0.115.0
+pydantic>=2.7.0
 requests>=2.25.1
-uvicorn>=0.14.0
+# Local development / native entrypoint (not used by the Vercel runtime)
+uvicorn>=0.30.0
+pyyaml>=6.0
+# Self-contained C/C++ compiler (Clang via Zig) so compiled submissions work
+# on the Python-only Vercel runtime.  It is large (~310 MB uncompressed) and
+# the first compile per function instance is slow (its libc++ cache is built
+# once, then reused from /tmp).  Remove this line if you only need Python or
+# use JUDGE_BACKEND=vercel-sandbox with an image that ships g++.
+ziglang==0.14.1
+# Isolated microVM execution for Vercel (JUDGE_BACKEND=vercel-sandbox).
+vercel-sandbox>=1.5.1

@@ -16,8 +16,10 @@ RUN useradd -M isolate \
     && usermod --add-subuids 200000-265535 --add-subgids 200000-265535 isolate
 
 WORKDIR /app
-COPY requirements.txt .
-RUN pip3 install -r requirements.txt
+# Native/Docker images run the isolate backend, so the serverless extras
+# (ziglang, vercel-sandbox) from requirements.txt are not needed here.
+COPY requirements-core.txt .
+RUN pip3 install -r requirements-core.txt
 
 # Since /app is typically bind-mounted from the host at runtime (owned
 # by the host user, not the container's root), git refuses to operate
