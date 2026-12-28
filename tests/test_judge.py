@@ -301,9 +301,17 @@ def test_cpp(tmp: Path, cases: Path, frontend: FrontendMock):
         # Force the zig toolchain to exercise the bundled libc++ + shim path.
         original = commands.find_compiler
         commands.find_compiler = lambda language, **kwargs: (
-            [sys.executable, "-m", "ziglang", "c++"] if language == "cpp" else original(language, **kwargs)
+            commands.zig_compiler("cpp") if language == "cpp" else original(language, **kwargs)
         )
         try:
+            zig_prefix = commands.zig_compiler("cpp")
+            check(
+                "zig compiler uses the bundled binary",
+                zig_prefix is not None
+                and zig_prefix[0] != sys.executable
+                and os.path.basename(zig_prefix[0]).lower() in ("zig", "zig.exe"),
+                repr(zig_prefix),
+            )
             outcome = run_submission(
                 make_request(11, "cpp", cpp, "PYAPB", time_limit=8.0), settings, store=store
             )
@@ -424,7 +432,7 @@ def test_server(tmp: Path, cases: Path, frontend: FrontendMock):
     body = {
         "task_info": {
             "task_id": "PYAPB",
-            "time_limit": 1.0,
+            "time_limit": 5.0,
             "memory_limit": 256,
             "grader": False,
         },

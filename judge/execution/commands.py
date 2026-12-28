@@ -93,11 +93,37 @@ def has_ziglang() -> bool:
     return importlib.util.find_spec("ziglang") is not None
 
 
+def zig_compiler(language: str) -> Optional[List[str]]:
+    """Command prefix for Zig's C/C++ driver (``zig cc`` / ``zig c++``).
+
+    The pip ``ziglang`` wheel bundles the compiler as a native executable, so
+    invoke that binary directly.  ``python -m ziglang`` is unreliable in
+    serverless runtimes: Vercel installs dependencies into a cold-start venv
+    while ``sys.executable`` stays the system interpreter
+    (``/var/lang/bin/python``), which has no ``ziglang`` module on its path.
+    """
+    driver = {"cpp": "c++", "c": "cc"}.get(language)
+    if driver is None:
+        return None
+    spec = importlib.util.find_spec("ziglang")
+    if spec is None or not spec.origin:
+        return None
+    package_dir = os.path.dirname(spec.origin)
+    executable = os.path.join(package_dir, "zig.exe" if os.name == "nt" else "zig")
+    if os.path.isfile(executable):
+        return [executable, driver]
+    # Fallback for layouts without the bundled binary.
+    return [sys.executable, "-m", "ziglang", driver]
+
+
 def is_zig(argv: Sequence[str]) -> bool:
-    return any(
-        part in ("zig", "zig.exe", "ziglang") or part.endswith("ziglang")
-        for part in argv
-    )
+    for part in argv:
+        base = os.path.basename(part).lower()
+        if base in ("zig", "zig.exe", "ziglang", "ziglang.exe", "python-zig", "python-zig.exe"):
+            return True
+        if "ziglang" in part.replace("\\", "/").lower():
+            return True
+    return False
 
 
 def _resolve(name: Optional[str]) -> Optional[str]:
@@ -124,7 +150,7 @@ def find_compiler(
             if path:
                 return [path]
         if has_ziglang():
-            return [sys.executable, "-m", "ziglang", "c++"]
+            return zig_compiler("cpp")
         return None
     if language == "c":
         for candidate in (cc, "gcc", "clang", "cc"):
@@ -132,7 +158,7 @@ def find_compiler(
             if path:
                 return [path]
         if has_ziglang():
-            return [sys.executable, "-m", "ziglang", "cc"]
+            return zig_compiler("c")
         return None
     if language == "ocaml":
         for candidate in (ocamlopt, "ocamlopt"):
