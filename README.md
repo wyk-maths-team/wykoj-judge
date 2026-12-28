@@ -71,13 +71,19 @@ cases so a verdict is still reported before the 300 s function limit.
 Git submodules are not checked out in Vercel deployments and the filesystem is
 read-only, so the judge fetches test cases at runtime:
 
-* `TEST_CASES_GITHUB` is downloaded as a tarball into
-  `/tmp/wykoj-judge/test_cases_cache/rev-*` on first use and refreshed when it
-  is older than `TEST_CASES_REFRESH_SECONDS` (default 300 s).
-* `POST /pull_test_cases` forces a refresh (the frontend calls it from its
-  GitHub push webhook). If no GitHub repo is configured the call is a no-op.
+* Each task is listed through the GitHub contents API
+  (`TEST_CASES_GITHUB`, optional `TEST_CASES_REF`; `GITHUB_TOKEN` for private
+  repositories). Only the files needed for judging are downloaded, lazily, and
+  cached under `<work dir>/test_cases_cache/<owner>__<repo>/<task_id>/`.
+  The repository may be huge (the WYKOJ one is ~4 GB); the whole repo is never
+  downloaded.
+* A cached listing is refreshed when it is older than
+  `TEST_CASES_REFRESH_SECONDS` (default 300 s). Files are re-downloaded when
+  their git blob SHA changes.
+* `POST /pull_test_cases` invalidates the cached listings (the frontend calls
+  it from its GitHub push webhook). Nothing is downloaded until needed.
 * A populated local `test_cases/` directory (or `TEST_CASES_DIR`) always wins,
-  which is the normal setup for native/Docker deployments.
+  per task, which is the normal setup for native/Docker deployments.
 
 > The frontend reads the same test-cases repository for `config.json`, sample
 > cases and the submission page. If the frontend is also hosted on a

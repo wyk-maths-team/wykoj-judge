@@ -1,24 +1,21 @@
-"""Locate and (when needed) fetch test cases.
+"""Locate and fetch test cases.
 
-On a normal self-hosted deployment test cases live in the repository
-(``test_cases/`` submodule) and are updated with ``git pull``.  Serverless
-deployments have a read-only filesystem and no git metadata, so the judge can
-instead download a tarball of the test cases repository from the GitHub API
-into a writable cache (``/tmp``) and refresh it when it goes stale.
+Native/Docker deployments read ``test_cases/<task_id>/`` from disk (the git
+submodule).  Serverless deployments have a read-only filesystem and no
+checkout, and the test-cases repository can be several gigabytes, so files are
+fetched per task from the GitHub API on demand and cached under the OS temp
+directory.  Only files that are actually needed are downloaded: a directory
+listing first, then each input/output file lazily.
 """
 
 from __future__ import annotations
 
-import io
+import json
 import logging
 import os
-import shutil
-import tarfile
 import threading
 import time
-import urllib.parse
-from pathlib import PurePosixPath
-from typing import Optional
+from typing import Optional, Set, Tuple
 
 import requests
 
@@ -26,8 +23,12 @@ from .settings import REPO_ROOT, Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
-MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024  # refusal threshold while extracting
-KEEP_OLD_REVISIONS_SECONDS = 600
+GITHUB_API = "https://api.github.com"
+LISTING_FILE = "_listing.json"
+MAX_FILE_BYTES = 256 * 1024 * 1024  # sanity cap for one test-case file
+
+_generation = 0
+_generation_lock = threading.Lock()
 
 
 class TestCasesNotFound(Exception):
@@ -38,6 +39,13 @@ class TestCaseSyncError(Exception):
     """Test cases could not be fetched from the configured source."""
 
 
+def invalidate_caches() -> None:
+    """Force directory listings to be re-fetched on the next access."""
+    global _generation
+    with _generation_lock:
+        _generation += 1
+
+
 def valid_task_id(task_id: str) -> bool:
     if not task_id or task_id in (".", "..") or task_id.startswith("."):
         return False
@@ -46,7 +54,7 @@ def valid_task_id(task_id: str) -> bool:
     return True
 
 
-def _parse_github_repo(url: str):
+def _parse_github_repo(url: str) -> Tuple[str, str]:
     u = (url or "").strip().rstrip("/")
     if not u:
         raise TestCaseSyncError("TEST_CASES_GITHUB is empty")
@@ -70,209 +78,230 @@ def _parse_github_repo(url: str):
     return parts[0], parts[1]
 
 
-class _IterStream(io.RawIOBase):
-    """File-like adapter over requests' streaming iterator."""
-
-    def __init__(self, iterator):
-        self._iterator = iterator
-        self._buffer = b""
-
-    def readable(self) -> bool:  # pragma: no cover - trivial
-        return True
-
-    def readinto(self, b):
-        while not self._buffer:
-            try:
-                self._buffer = next(self._iterator)
-            except StopIteration:
-                return 0
-        n = min(len(b), len(self._buffer))
-        b[:n] = self._buffer[:n]
-        self._buffer = self._buffer[n:]
-        return n
-
-
 class TestCaseStore:
     def __init__(self, settings: Optional[Settings] = None):
         self.settings = settings or get_settings()
         self._lock = threading.Lock()
-        self._active_dir: Optional[str] = None
-        self._last_sync = 0.0
-        self._cache_root = os.path.join(
-            self.settings.work_directory(), "test_cases_cache"
-        )
-        self._local_dir = self.settings.test_cases_dir or str(
-            REPO_ROOT / "test_cases"
-        )
+        self._local_dir = self.settings.test_cases_dir or str(REPO_ROOT / "test_cases")
 
-    # -- discovery ---------------------------------------------------------
+    # -- helpers -----------------------------------------------------------
 
-    @staticmethod
-    def _has_task_dirs(path: str) -> bool:
-        try:
-            return any(
-                valid_task_id(name) and os.path.isdir(os.path.join(path, name))
-                for name in os.listdir(path)
-            )
-        except OSError:
-            return False
-
-    def _prefer_local(self) -> bool:
-        return self._has_task_dirs(self._local_dir)
-
-    def _fresh(self) -> bool:
-        if not self._active_dir or not os.path.isdir(self._active_dir):
-            return False
-        ttl = int(self.settings.test_cases_refresh_seconds or 0)
-        if ttl <= 0:
-            return True
-        return (time.time() - self._last_sync) < ttl
-
-    def base_dir(self) -> str:
-        if self._prefer_local():
-            return self._local_dir
+    def _repo(self) -> Optional[Tuple[str, str]]:
         if not self.settings.test_cases_github:
-            return self._local_dir
-        if self._fresh():
-            return self._active_dir  # type: ignore[return-value]
-        with self._lock:
-            if self._fresh():
-                return self._active_dir  # type: ignore[return-value]
-            try:
-                self._active_dir = self._sync_locked()
-            except Exception as exc:
-                logger.error("could not sync test cases from GitHub: %s", exc)
-                if self._active_dir and os.path.isdir(self._active_dir):
-                    return self._active_dir
-                raise TestCaseSyncError(str(exc)) from exc
-            return self._active_dir
+            return None
+        return _parse_github_repo(self.settings.test_cases_github)
 
-    def task_dir(self, task_id: str) -> str:
-        if not valid_task_id(task_id):
-            raise TestCasesNotFound(f"invalid task id: {task_id!r}")
-        base = self.base_dir()
-        path = os.path.join(base, task_id)
-        if not os.path.isdir(path):
-            raise TestCasesNotFound(
-                f"test cases for task {task_id!r} not found in {base}"
-            )
-        return path
-
-    # -- updating ----------------------------------------------------------
-
-    def pull(self) -> bool:
-        """Force-refresh the test cases.  Used by /pull_test_cases."""
-        if self._prefer_local():
-            logger.info(
-                "test cases are served from the local checkout; nothing to pull"
-            )
-            return True
-        if not self.settings.test_cases_github:
-            logger.warning("no test case source configured")
-            return False
-        with self._lock:
-            try:
-                self._active_dir = self._sync_locked()
-                return True
-            except Exception as exc:
-                logger.error("failed to pull test cases: %s", exc)
-                return False
-
-    def _sync_locked(self) -> str:
-        owner, repo = _parse_github_repo(self.settings.test_cases_github or "")
-        ref = (self.settings.test_cases_ref or "").strip().strip("/")
-        url = f"https://api.github.com/repos/{owner}/{repo}/tarball"
-        if ref:
-            url += "/" + urllib.parse.quote(ref, safe="")
-
+    def _headers(self, accept: str) -> dict:
         headers = {
-            "Accept": "application/vnd.github+json",
+            "Accept": accept,
             "User-Agent": "wykoj-judge",
             "X-GitHub-Api-Version": "2022-11-28",
         }
         if self.settings.github_token:
             headers["Authorization"] = f"Bearer {self.settings.github_token}"
+        return headers
 
-        os.makedirs(self._cache_root, exist_ok=True)
-        rev = os.path.join(self._cache_root, f"rev-{int(time.time() * 1000)}")
-        os.makedirs(rev, exist_ok=True)
-        rev_abs = os.path.abspath(rev) + os.sep
-        total = 0
-        extracted = 0
+    def _local_task_dir(self, task_id: str) -> Optional[str]:
+        if not valid_task_id(task_id):
+            return None
+        path = os.path.join(self._local_dir, task_id)
+        return path if os.path.isdir(path) else None
 
-        logger.info("[GitHub] downloading test cases from %s", self.settings.test_cases_github)
+    def _cache_task_dir(self, task_id: str, owner: str, repo: str) -> str:
+        base = os.path.join(
+            self.settings.work_directory(), "test_cases_cache", f"{owner}__{repo}"
+        )
+        return os.path.join(base, task_id)
+
+    def _meta_path(self, task_id: str, owner: str, repo: str) -> str:
+        return os.path.join(self._cache_task_dir(task_id, owner, repo), LISTING_FILE)
+
+    @staticmethod
+    def _read_meta(path: str) -> Optional[dict]:
         try:
-            with requests.get(
-                url, headers=headers, stream=True, timeout=(10, 120)
-            ) as resp:
-                if resp.status_code != 200:
-                    body = b""
-                    try:
-                        body = next(resp.iter_content(256), b"") or b""
-                    except Exception:
-                        pass
-                    raise TestCaseSyncError(
-                        f"GitHub API returned HTTP {resp.status_code}: {body[:200]!r}"
-                    )
-                stream = _IterStream(resp.iter_content(64 * 1024))
-                try:
-                    archive = tarfile.open(fileobj=stream, mode="r|gz")
-                except tarfile.TarError as exc:
-                    raise TestCaseSyncError(f"invalid test case archive: {exc}") from exc
-                with archive:
-                    for member in archive:
-                        if not member.isfile():
-                            continue
-                        parts = [
-                            p
-                            for p in PurePosixPath(member.name).parts
-                            if p not in ("", ".", "/")
-                        ]
-                        if len(parts) < 2:
-                            continue
-                        rel = parts[1:]  # drop "<repo>-<sha>" top-level folder
-                        if any(p == ".." for p in rel):
-                            continue
-                        total += member.size
-                        if total > MAX_ARCHIVE_BYTES:
-                            raise TestCaseSyncError("test case archive is too large")
-                        target = os.path.join(rev, *rel)
-                        if not os.path.abspath(target).startswith(rev_abs):
-                            continue
-                        os.makedirs(os.path.dirname(target), exist_ok=True)
-                        src = archive.extractfile(member)
-                        if src is None:
-                            continue
-                        with open(target, "wb") as out:
-                            shutil.copyfileobj(src, out)
-                        extracted += 1
-        except requests.RequestException as exc:
-            shutil.rmtree(rev, ignore_errors=True)
-            raise TestCaseSyncError(f"could not download test cases: {exc}") from exc
-        except Exception:
-            shutil.rmtree(rev, ignore_errors=True)
-            raise
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
 
-        if not self._has_task_dirs(rev):
-            shutil.rmtree(rev, ignore_errors=True)
-            raise TestCaseSyncError("the test case archive contains no task directories")
+    @staticmethod
+    def _write_meta(path: str, meta: dict) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+        os.replace(tmp, path)
 
-        self._last_sync = time.time()
-        self._cleanup_old(self._active_dir)
-        logger.info("[GitHub] synced %d test case files", extracted)
-        return rev
+    # -- GitHub listing ----------------------------------------------------
 
-    def _cleanup_old(self, keep: Optional[str]) -> None:
-        try:
+    def _listing(self, task_id: str) -> Optional[dict]:
+        """Directory listing of a task on GitHub, cached to the work directory.
+
+        Returns None when the task directory does not exist in the repository.
+        """
+        repo = self._repo()
+        if repo is None:
+            return None
+        owner, repo_name = repo
+        meta_path = self._meta_path(task_id, owner, repo_name)
+        ttl = int(self.settings.test_cases_refresh_seconds or 0)
+        ref = self.settings.test_cases_ref or ""
+
+        with self._lock:
+            meta = self._read_meta(meta_path)
             now = time.time()
-            for name in os.listdir(self._cache_root):
-                path = os.path.join(self._cache_root, name)
-                if path == keep or not os.path.isdir(path):
-                    continue
+            if (
+                meta is not None
+                and meta.get("generation") == _generation
+                and meta.get("ref") == ref
+                and (ttl <= 0 or now - float(meta.get("fetched_at", 0)) < ttl)
+            ):
+                return meta
+
+            url = f"{GITHUB_API}/repos/{owner}/{repo_name}/contents/{task_id}"
+            params = {"ref": ref} if ref else None
+            try:
+                response = requests.get(
+                    url,
+                    headers=self._headers("application/vnd.github+json"),
+                    params=params,
+                    timeout=(10, 60),
+                )
+            except requests.RequestException as exc:
+                raise TestCaseSyncError(f"could not list {task_id}: {exc}") from exc
+            if response.status_code == 404:
+                return None
+            if response.status_code != 200:
+                raise TestCaseSyncError(
+                    f"GitHub API returned HTTP {response.status_code} listing {task_id}"
+                )
+            try:
+                entries = response.json()
+            except ValueError as exc:
+                raise TestCaseSyncError(f"invalid listing for {task_id}: {exc}") from exc
+            if not isinstance(entries, list):
+                return None
+
+            files = {}
+            dirs = []
+            for entry in entries:
+                if entry.get("type") == "file":
+                    files[entry["name"]] = {
+                        "sha": entry.get("sha"),
+                        "size": entry.get("size"),
+                        "url": entry.get("download_url"),
+                    }
+                elif entry.get("type") == "dir":
+                    dirs.append(entry.get("name"))
+            meta = {
+                "fetched_at": now,
+                "ref": ref,
+                "generation": _generation,
+                "files": files,
+                "dirs": dirs,
+            }
+            self._write_meta(meta_path, meta)
+            return meta
+
+    # -- public API --------------------------------------------------------
+
+    def list_files(self, task_id: str) -> Set[str]:
+        if not valid_task_id(task_id):
+            raise TestCasesNotFound(f"invalid task id: {task_id!r}")
+        local = self._local_task_dir(task_id)
+        if local is not None:
+            try:
+                return {
+                    name
+                    for name in os.listdir(local)
+                    if os.path.isfile(os.path.join(local, name))
+                }
+            except OSError as exc:
+                raise TestCasesNotFound(f"cannot list test cases of {task_id!r}: {exc}")
+        if not self.settings.test_cases_github:
+            raise TestCasesNotFound(
+                f"test cases for task {task_id!r} not found in {self._local_dir}"
+            )
+        meta = self._listing(task_id)
+        if meta is None:
+            raise TestCasesNotFound(f"test cases for task {task_id!r} not found in GitHub")
+        return set(meta.get("files", {}).keys())
+
+    def read_file(self, task_id: str, name: str) -> str:
+        if not valid_task_id(task_id) or not name or name in (".", ".."):
+            raise TestCasesNotFound(f"invalid test case path: {task_id!r}/{name!r}")
+        if "/" in name or "\\" in name:
+            raise TestCasesNotFound(f"invalid test case path: {task_id!r}/{name!r}")
+
+        local = self._local_task_dir(task_id)
+        if local is not None:
+            path = os.path.join(local, name)
+            if not os.path.isfile(path):
+                raise TestCasesNotFound(f"{task_id}/{name} not found")
+            with open(path, encoding="utf-8", errors="replace") as f:
+                return f.read()
+
+        return self._remote_read(task_id, name)
+
+    def _remote_read(self, task_id: str, name: str) -> str:
+        repo = self._repo()
+        if repo is None:
+            raise TestCasesNotFound(f"test cases for task {task_id!r} not found")
+        owner, repo_name = repo
+        meta = self._listing(task_id)
+        if meta is None:
+            raise TestCasesNotFound(f"test cases for task {task_id!r} not found in GitHub")
+        entry = meta.get("files", {}).get(name)
+        if not entry:
+            raise TestCasesNotFound(f"{task_id}/{name} not found")
+        size = entry.get("size")
+        if isinstance(size, int) and size > MAX_FILE_BYTES:
+            raise TestCaseSyncError(f"{task_id}/{name} is too large ({size} bytes)")
+
+        task_cache = self._cache_task_dir(task_id, owner, repo_name)
+        path = os.path.join(task_cache, name)
+        sha = str(entry.get("sha") or "")
+        sha_path = path + ".sha"
+
+        with self._lock:
+            if os.path.isfile(path) and sha:
                 try:
-                    if now - os.path.getmtime(path) > KEEP_OLD_REVISIONS_SECONDS:
-                        shutil.rmtree(path, ignore_errors=True)
+                    with open(sha_path, "r", encoding="utf-8") as f:
+                        recorded = f.read().strip()
                 except OSError:
-                    pass
-        except OSError:
-            pass
+                    recorded = None
+                if recorded == sha:
+                    with open(path, encoding="utf-8", errors="replace") as f:
+                        return f.read()
+
+            url = entry.get("url")
+            if not url:
+                raise TestCasesNotFound(f"{task_id}/{name} has no download URL")
+            try:
+                response = requests.get(
+                    url, headers=self._headers("*/*"), timeout=(10, 120)
+                )
+            except requests.RequestException as exc:
+                raise TestCaseSyncError(f"could not download {task_id}/{name}: {exc}") from exc
+            if response.status_code != 200:
+                raise TestCaseSyncError(
+                    f"GitHub returned HTTP {response.status_code} for {task_id}/{name}"
+                )
+            data = response.content
+            os.makedirs(task_cache, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+            if sha:
+                with open(sha_path, "w", encoding="utf-8") as f:
+                    f.write(sha)
+            return data.decode("utf-8", "replace")
+
+    def pull(self) -> bool:
+        """Invalidate cached listings; used by /pull_test_cases."""
+        invalidate_caches()
+        if self._repo() is None:
+            logger.info("test cases are served from the local checkout; nothing to pull")
+        return True

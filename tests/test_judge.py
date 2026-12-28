@@ -118,7 +118,7 @@ def make_request(
     task_id,
     # Generous default: on Windows the runner uses wall-clock time as a proxy
     # for CPU time, and process startup there is noisy.  Linux measures CPU.
-    time_limit=3.0,
+    time_limit=5.0,
     memory_limit=256,
     grader=False,
     task_type="BATCH",
@@ -280,7 +280,7 @@ def test_cpp(tmp: Path, cases: Path, frontend: FrontendMock):
     # A generous limit keeps the Windows wall-clock proxy stable on first launch
     # (antivirus scanning a freshly built executable); Linux measures CPU time.
     outcome = run_submission(
-        make_request(10, "cpp", cpp, "PYAPB", time_limit=3.0), settings, store=store
+        make_request(10, "cpp", cpp, "PYAPB", time_limit=8.0), settings, store=store
     )
     check("c++ AC (g++/clang)", verdicts(outcome) == [Verdict.AC], repr(outcome))
     if not isinstance(outcome, Verdict):
@@ -293,7 +293,7 @@ def test_cpp(tmp: Path, cases: Path, frontend: FrontendMock):
 
     bad_cpp = "int main() { this is not c++; }\n"
     outcome = run_submission(
-        make_request(12, "cpp", bad_cpp, "PYAPB", time_limit=3.0), settings, store=store
+        make_request(12, "cpp", bad_cpp, "PYAPB", time_limit=8.0), settings, store=store
     )
     check("c++ CE", outcome == Verdict.CE, repr(outcome))
 
@@ -305,7 +305,7 @@ def test_cpp(tmp: Path, cases: Path, frontend: FrontendMock):
         )
         try:
             outcome = run_submission(
-                make_request(11, "cpp", cpp, "PYAPB", time_limit=3.0), settings, store=store
+                make_request(11, "cpp", cpp, "PYAPB", time_limit=8.0), settings, store=store
             )
             check("c++ AC (zig)", verdicts(outcome) == [Verdict.AC], repr(outcome))
         finally:
@@ -319,7 +319,7 @@ def test_grader(tmp: Path, cases: Path, frontend: FrontendMock, grader_py: str, 
     good = "a, b = map(int, input().split())\nprint(a + b)\n"
     outcome = run_submission(
         make_request(
-            20, "py", good, "GRADER", time_limit=3.0, grader=True,
+            20, "py", good, "GRADER", time_limit=8.0, grader=True,
             grader_source=grader_py, grader_language="py"
         ),
         settings,
@@ -330,7 +330,7 @@ def test_grader(tmp: Path, cases: Path, frontend: FrontendMock, grader_py: str, 
     partial = "a, b = map(int, input().split())\nprint(a + b + 1)\n"
     outcome = run_submission(
         make_request(
-            21, "py", partial, "GRADER", time_limit=3.0, grader=True,
+            21, "py", partial, "GRADER", time_limit=8.0, grader=True,
             grader_source=grader_py, grader_language="py"
         ),
         settings,
@@ -345,7 +345,7 @@ def test_grader(tmp: Path, cases: Path, frontend: FrontendMock, grader_py: str, 
     bad = "print('nope')\n"
     outcome = run_submission(
         make_request(
-            22, "py", bad, "GRADER", time_limit=3.0, grader=True,
+            22, "py", bad, "GRADER", time_limit=8.0, grader=True,
             grader_source=grader_py, grader_language="py"
         ),
         settings,
@@ -365,7 +365,7 @@ def test_interactive(tmp: Path, cases: Path, frontend: FrontendMock, interactive
             "cpp",
             submission,
             "INTERACTIVE",
-            time_limit=3.0,
+            time_limit=8.0,
             grader=True,
             grader_source=interactive_grader,
             grader_language="cpp",
@@ -383,7 +383,7 @@ def test_interactive(tmp: Path, cases: Path, frontend: FrontendMock, interactive
             "cpp",
             wrong,
             "INTERACTIVE",
-            time_limit=3.0,
+            time_limit=8.0,
             grader=True,
             grader_source=interactive_grader,
             grader_language="cpp",
@@ -458,45 +458,49 @@ def test_server(tmp: Path, cases: Path, frontend: FrontendMock):
 
 
 def test_github_sync(tmp: Path):
-    # Build a fake tarball shaped like GitHub's /tarball response.
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        for name, content in (
-            ("wykoj-test-cases-master/SYNC/1.1.in", "1 2\n"),
-            ("wykoj-test-cases-master/SYNC/1.1.out", "3\n"),
-            ("wykoj-test-cases-master/SYNC/config.json", '{"grader": false, "batched": false}'),
-        ):
-            data = content.encode()
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            tf.addfile(info, io.BytesIO(data))
-    archive = buf.getvalue()
+    # Fake the GitHub contents API (listing) and raw download URLs.
+    listing = [
+        {"name": "1.1.in", "type": "file", "sha": "sha-in", "size": 4, "download_url": "https://raw.example/1.1.in"},
+        {"name": "1.1.out", "type": "file", "sha": "sha-out", "size": 2, "download_url": "https://raw.example/1.1.out"},
+        {"name": "config.json", "type": "file", "sha": "sha-cfg", "size": 34, "download_url": "https://raw.example/config.json"},
+    ]
+    raw_files = {
+        "https://raw.example/1.1.in": b"1 2\n",
+        "https://raw.example/1.1.out": b"3\n",
+        "https://raw.example/config.json": b'{"grader": false, "batched": false}',
+    }
 
     class FakeResponse:
-        status_code = 200
+        def __init__(self, status_code=200, json_data=None, content=b""):
+            self.status_code = status_code
+            self._json = json_data
+            self.content = content
 
-        def __enter__(self):
-            return self
+        def json(self):
+            if self._json is None:
+                raise ValueError("no json")
+            return self._json
 
-        def __exit__(self, *exc):
-            return False
-
-        def iter_content(self, chunk_size=65536):
-            for i in range(0, len(archive), chunk_size):
-                yield archive[i : i + chunk_size]
+    def fake_get(url, headers=None, params=None, timeout=None, **kwargs):
+        if "/contents/" in url:
+            return FakeResponse(200, json_data=listing)
+        if url in raw_files:
+            return FakeResponse(200, content=raw_files[url])
+        return FakeResponse(404)
 
     import judge.test_cases as tc
 
     original_get = tc.requests.get
-    tc.requests.get = lambda *a, **k: FakeResponse()
+    tc.requests.get = fake_get
     try:
         empty_cases = tmp / "empty_cases"
         empty_cases.mkdir(exist_ok=True)
         settings = make_settings(tmp, empty_cases, "http://127.0.0.1:1")
         settings.test_cases_github = "https://github.com/example/wykoj-test-cases"
         store = TestCaseStore(settings)
-        task_dir = store.task_dir("SYNC")
-        check("github sync extracts task", (Path(task_dir) / "1.1.out").read_text() == "3\n")
+        files = store.list_files("SYNC")
+        check("github listing", {"1.1.in", "1.1.out"} <= files, repr(files))
+        check("github reads file lazily", store.read_file("SYNC", "1.1.out") == "3\n")
         check("github pull works", store.pull() is True)
         check("github url parse", _parse_github_repo("git@github.com:a/b.git") == ("a", "b"))
     finally:
