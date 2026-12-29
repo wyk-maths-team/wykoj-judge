@@ -360,6 +360,13 @@ class TestCaseStore:
         return self._remote_read(task_id, name)
 
     def _remote_read(self, task_id: str, name: str) -> str:
+        return self._remote_fetch(task_id, name, want_text=True) or ""
+
+    def _warm(self, task_id: str, name: str) -> None:
+        """Make sure the file is cached on disk, without decoding it."""
+        self._remote_fetch(task_id, name, want_text=False)
+
+    def _remote_fetch(self, task_id: str, name: str, *, want_text: bool) -> Optional[str]:
         repo = self._repo()
         if repo is None:
             raise TestCasesNotFound(f"test cases for task {task_id!r} not found")
@@ -382,7 +389,7 @@ class TestCaseStore:
         with self._file_lock(f"{task_id}/{name}"):
             cached = self._cached_content(task_id, name, sha)
             if cached is not None:
-                return cached
+                return cached if want_text else None
 
             if os.path.isfile(path) and sha:
                 try:
@@ -391,6 +398,8 @@ class TestCaseStore:
                 except OSError:
                     recorded = None
                 if recorded == sha:
+                    if not want_text:
+                        return None
                     with open(path, encoding="utf-8", errors="replace") as f:
                         text = f.read()
                     self._store_content(task_id, name, sha, text)
@@ -400,25 +409,36 @@ class TestCaseStore:
             if not url:
                 raise TestCasesNotFound(f"{task_id}/{name} has no download URL")
             try:
-                response = self._http().get(
-                    url, headers=self._headers("*/*"), timeout=(10, 120)
-                )
+                # stream to disk: a 12 MB input is not held in memory, so the
+                # prefetch can run many downloads at once
+                with self._http().get(
+                    url,
+                    headers=self._headers("*/*"),
+                    timeout=(10, 300),
+                    stream=True,
+                ) as response:
+                    if response.status_code != 200:
+                        raise TestCaseSyncError(
+                            f"GitHub returned HTTP {response.status_code} for {task_id}/{name}"
+                        )
+                    self._ensure_private(task_cache)
+                    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                    with open(tmp, "wb") as f:
+                        for block in response.iter_content(1024 * 1024):
+                            if block:
+                                f.write(block)
+            except TestCaseSyncError:
+                raise
             except requests.RequestException as exc:
                 raise TestCaseSyncError(f"could not download {task_id}/{name}: {exc}") from exc
-            if response.status_code != 200:
-                raise TestCaseSyncError(
-                    f"GitHub returned HTTP {response.status_code} for {task_id}/{name}"
-                )
-            data = response.content
-            self._ensure_private(task_cache)
-            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-            with open(tmp, "wb") as f:
-                f.write(data)
             os.replace(tmp, path)
             if sha:
                 with open(sha_path, "w", encoding="utf-8") as f:
                     f.write(sha)
-            text = data.decode("utf-8", "replace")
+            if not want_text:
+                return None
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
             self._store_content(task_id, name, sha, text)
             return text
 
@@ -454,12 +474,12 @@ class TestCaseStore:
             max_bytes = int(
                 self.settings.test_cases_prefetch_max_bytes or 512 * 1024 * 1024
             )
-        # Each worker holds a whole file in memory: fewer in flight when the
-        # task's data is large, rather than skipping the prefetch entirely.
+        # Downloads stream to disk, so concurrency is not limited by file size;
+        # large sets still use a few fewer connections to stay polite.
         if total > 160 * 1024 * 1024:
-            workers = min(workers, 8)
+            workers = min(workers, 24)
         elif total > 64 * 1024 * 1024:
-            workers = min(workers, 16)
+            workers = min(workers, 32)
         if total > max_bytes:
             logger.info(
                 "prefetch skipped for %s: %.1f MB exceeds the %d MB limit",
@@ -473,7 +493,7 @@ class TestCaseStore:
 
         def _one(file_name: str):
             try:
-                self.read_file(task_id, file_name)
+                self._warm(task_id, file_name)
                 return None
             except Exception as exc:  # pragma: no cover - network dependent
                 return f"{file_name}: {exc}"
