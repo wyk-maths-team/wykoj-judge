@@ -27,7 +27,7 @@ def main() -> int:
         manifest = json.load(f)
     inputs = manifest.pop("inputs", [])
     files = manifest.pop("files", {}) or {}
-    max_output = int(manifest.get("max_output") or 4 * 1024 * 1024)
+    max_output = int(manifest.get("max_output") or 32 * 1024 * 1024)
     cwd = manifest.get("cwd")
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

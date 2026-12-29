@@ -82,7 +82,10 @@ class Settings:
     # Overall budget for one submission. Kept well below the Vercel function
     # limit (300 s on Hobby) so a verdict can still be reported in time.
     max_job_seconds: float = 210.0
-    max_output_bytes: int = 4 * 1024 * 1024
+    # Captured stdout per test case. Some tasks legitimately print ~10 MB
+    # (e.g. C2635); the old 4 MB cap truncated those and turned correct
+    # solutions into WA.
+    max_output_bytes: int = 32 * 1024 * 1024
     # Generous: the first Zig (libc++/zig cc) compile in a fresh environment can
     # take well over a minute while its standard library cache is built.
     compile_timeout: float = 180.0
@@ -144,7 +147,7 @@ def load_settings() -> Settings:
     s.port = _env_number("PORT", 8080, int)
     s.max_processes = _env_number("JUDGE_MAX_PROCESSES", 4, int)
     s.max_job_seconds = _env_number("JUDGE_MAX_SECONDS", 210.0, float)
-    s.max_output_bytes = _env_number("JUDGE_MAX_OUTPUT_BYTES", 4 * 1024 * 1024, int)
+    s.max_output_bytes = _env_number("JUDGE_MAX_OUTPUT_BYTES", 32 * 1024 * 1024, int)
     s.compile_timeout = _env_number("JUDGE_COMPILE_TIMEOUT", 180.0, float)
     s.grader_time_limit = _env_number("JUDGE_GRADER_TIME_LIMIT", 10.0, float)
     s.grader_memory_limit = _env_number("JUDGE_GRADER_MEMORY_LIMIT", 1024, int)

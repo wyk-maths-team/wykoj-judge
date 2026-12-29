@@ -7,7 +7,7 @@ Invoked by the judge backends as a subprocess::
 The spec arrives as JSON in the ``WYKOJ_RUN_SPEC`` environment variable::
 
     {"argv": ["/path/to/prog", "arg"], "cwd": "/path", "time_limit": 1.0,
-     "memory_limit_mb": 256, "wall_limit": 5.0, "max_output": 4194304}
+     "memory_limit_mb": 256, "wall_limit": 5.0, "max_output": 33554432}
 
 The program inherits the runner's stdin; its stdout/stderr are captured into
 temporary files.  Exactly one JSON object is written to the runner's stdout:
@@ -384,7 +384,7 @@ def main():
         return
     spec = json.loads(raw)
     cwd = spec.get("cwd") or os.getcwd()
-    max_output = int(spec.get("max_output") or 4 * 1024 * 1024)
+    max_output = int(spec.get("max_output") or 32 * 1024 * 1024)
 
     tmpdir = tempfile.mkdtemp(prefix="wykoj-run-")
     out_path = os.path.join(tmpdir, "stdout")
