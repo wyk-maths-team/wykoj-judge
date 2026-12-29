@@ -523,6 +523,7 @@ class VercelSandboxBackend(Backend):
         fork/exec and the same rlimits); only the per-case API round trip is
         removed, which is what dominates on small O(1) solutions.
         """
+        wall_limit = wall_limit_for(time_limit, self.settings)
         chunks = list(self._chunk_inputs(inputs, wall_limit))
         if not chunks:
             return []
@@ -537,7 +538,6 @@ class VercelSandboxBackend(Backend):
                 for _ in inputs
             ]
 
-        wall_limit = wall_limit_for(time_limit, self.settings)
         pending = box.meta.pop("pending_files", None) or {}
         paths = [
             posixpath.join(box.workdir, f"batch-manifest-{i}.json")
