@@ -107,6 +107,8 @@ class Settings:
     test_cases_ref: str | None = None
     github_token: str | None = None
     test_cases_refresh_seconds: int = 300
+    # Per-file downloads are latency-bound: one thread per file up to this cap.
+    test_cases_prefetch_workers: int = 64
 
     # Optional prepared image/snapshot for the Vercel Sandbox backend.  Compiled
     # languages need one that ships gcc/g++/ocamlopt.
@@ -161,6 +163,9 @@ def load_settings() -> Settings:
     s.github_token = _env("GITHUB_TOKEN") or cfg.get("GITHUB_TOKEN")
     s.test_cases_refresh_seconds = _env_number(
         "TEST_CASES_REFRESH_SECONDS", 300, int
+    )
+    s.test_cases_prefetch_workers = _env_number(
+        "TEST_CASES_PREFETCH_WORKERS", 64, int
     )
 
     s.vercel_sandbox_snapshot_id = _env("VERCEL_SANDBOX_SNAPSHOT_ID")
