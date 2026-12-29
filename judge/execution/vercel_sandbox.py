@@ -32,17 +32,26 @@ from .base import (
     ExecutionResult,
     JudgeCleanupError,
 )
-from .common import parse_runner_result, wall_limit_for
+from .common import parse_runner_result, parse_runner_results, wall_limit_for
 
 logger = logging.getLogger(__name__)
 
 RUNNER_PATH = str(Path(__file__).resolve().parent / "runner.py")
+BATCH_RUNNER_PATH = str(Path(__file__).resolve().parent / "batch_runner.py")
 ROOT = "/tmp/wykoj-judge"
 COMPILE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Which toolchain the last sandbox built from a given snapshot/image had.
+# The probe costs a round trip on every submission; the answer only depends
+# on the snapshot, which never changes.
+_TOOLCHAIN_CACHE: Dict[str, Dict[str, str]] = {}
+# Test cases run per sandbox command.  Bounded so one long subtask cannot
+# exceed the function wall-clock limit in a single unkillable round trip.
+BATCH_CHUNK = 32
 
 
 class VercelSandboxBackend(Backend):
     name = "vercel-sandbox"
+    supports_batch = True
 
     def __init__(self, settings: Settings):
         try:
@@ -84,22 +93,35 @@ class VercelSandboxBackend(Backend):
         self._box.fs.mkdir(ROOT, recursive=True)
         runner_src = Path(RUNNER_PATH).read_text(encoding="utf-8")
         self._box.fs.write_text(posixpath.join(ROOT, "runner.py"), runner_src)
+        batch_src = Path(BATCH_RUNNER_PATH).read_text(encoding="utf-8")
+        self._box.fs.write_text(posixpath.join(ROOT, "batch_runner.py"), batch_src)
 
-        probe = (
-            "for c in python3 python gcc g++ clang cc c++ ocamlopt zig; do "
-            "p=$(command -v $c 2>/dev/null) || continue; echo \"$c=$p\"; done"
+        cache_key = (
+            self.settings.vercel_sandbox_snapshot_id
+            or self.settings.vercel_sandbox_image
+            or ""
         )
-        try:
-            res = self._box.run_command(
-                "sh", ["-c", probe], capture_output=True, kill_after=30
+        cached = _TOOLCHAIN_CACHE.get(cache_key)
+        if cached is not None:
+            self._found = dict(cached)
+        else:
+            probe = (
+                "for c in python3 python gcc g++ clang cc c++ ocamlopt zig; do "
+                "p=$(command -v $c 2>/dev/null) || continue; echo \"$c=$p\"; done"
             )
-            output = (res.stdout or b"").decode("utf-8", "replace")
-            for line in output.splitlines():
-                if "=" in line:
-                    key, value = line.split("=", 1)
-                    self._found[key.strip()] = value.strip()
-        except Exception as exc:  # pragma: no cover - network/SDK dependent
-            logger.warning("sandbox toolchain probe failed: %s", exc)
+            try:
+                res = self._box.run_command(
+                    "sh", ["-c", probe], capture_output=True, kill_after=30
+                )
+                output = (res.stdout or b"").decode("utf-8", "replace")
+                for line in output.splitlines():
+                    if "=" in line:
+                        key, value = line.split("=", 1)
+                        self._found[key.strip()] = value.strip()
+                if self._found:
+                    _TOOLCHAIN_CACHE[cache_key] = dict(self._found)
+            except Exception as exc:  # pragma: no cover - network/SDK dependent
+                logger.warning("sandbox toolchain probe failed: %s", exc)
         self._python = self._found.get("python3") or self._found.get("python")
 
     def close(self) -> None:
@@ -263,6 +285,85 @@ class VercelSandboxBackend(Backend):
             logger.error("sandbox execution failed: %s", exc)
             return ExecutionResult(status="XX", message=f"sandbox execution failed: {exc}")
         return parse_runner_result(proc.stdout or b"", proc.stderr or b"")
+
+    def run_batch(
+        self,
+        box: BoxHandle,
+        argv: List[str],
+        inputs: List[str],
+        time_limit: Optional[float] = None,
+        memory_limit: Optional[int] = None,
+    ) -> List[ExecutionResult]:
+        """Run the program for many inputs with one round trip per chunk.
+
+        Each case still gets its own ``runner`` run inside the sandbox (same
+        fork/exec and the same rlimits); only the per-case API round trip is
+        removed, which is what dominates on small O(1) solutions.
+        """
+        results: List[ExecutionResult] = []
+        for start in range(0, len(inputs), BATCH_CHUNK):
+            chunk = inputs[start:start + BATCH_CHUNK]
+            results.extend(
+                self._run_batch_chunk(box, argv, chunk, time_limit, memory_limit)
+            )
+        return results
+
+    def _run_batch_chunk(
+        self,
+        box: BoxHandle,
+        argv: List[str],
+        inputs: List[str],
+        time_limit: Optional[float],
+        memory_limit: Optional[int],
+    ) -> List[ExecutionResult]:
+        if self._box is None:
+            return [
+                ExecutionResult(status="XX", message="the sandbox is not running")
+                for _ in inputs
+            ]
+        if not self._python:
+            return [
+                ExecutionResult(status="XX", message="no Python interpreter in the sandbox")
+                for _ in inputs
+            ]
+        wall_limit = wall_limit_for(time_limit, self.settings)
+        manifest_path = posixpath.join(box.workdir, "batch-manifest.json")
+        self._box.fs.write_text(
+            manifest_path,
+            json.dumps(
+                {
+                    "argv": list(argv),
+                    "cwd": box.workdir,
+                    "time_limit": time_limit,
+                    "memory_limit_mb": memory_limit,
+                    "wall_limit": wall_limit,
+                    "max_output": self.settings.max_output_bytes,
+                    # The inputs travel inside the manifest: one upload for
+                    # the whole chunk instead of one round trip per case.
+                    "inputs": list(inputs),
+                }
+            ),
+        )
+        try:
+            proc = self._box.run_command(
+                self._python,
+                [posixpath.join(ROOT, "batch_runner.py"), manifest_path],
+                cwd=box.workdir,
+                env={"PATH": COMPILE_PATH},
+                capture_output=True,
+                kill_after=wall_limit * len(inputs) + 30.0,
+            )
+        except Exception as exc:
+            logger.error("sandbox batch execution failed: %s", exc)
+            return [
+                ExecutionResult(
+                    status="XX", message=f"sandbox batch execution failed: {exc}"
+                )
+                for _ in inputs
+            ]
+        return parse_runner_results(
+            proc.stdout or b"", proc.stderr or b"", expected=len(inputs)
+        )
 
     # -- cleanup -----------------------------------------------------------
 

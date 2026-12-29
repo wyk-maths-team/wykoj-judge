@@ -188,58 +188,71 @@ def _evaluate(
             for future_st in dependencies:
                 reverse_dependencies.setdefault(int(future_st), []).append(int(st))
 
-    test_cases_generator = TestCaseManager.iter_test_cases(task_info, store)
-    try:
-        test_case = next(test_cases_generator)
-        while True:
-            if deadline is not None and not test_case.skip:
-                remaining = deadline - time.monotonic()
-                # Make sure this test case (and its grader run, if any) fits in
-                # what is left of the submission budget; otherwise report SE
-                # instead of being killed mid-way by the platform timeout.
-                required = _required_case_budget(
-                    task_info, has_batch_grader, settings
-                )
-                if remaining < required:
-                    raise JudgeDeadlineExceeded()
+    if (
+        task_type == TaskType.BATCH
+        and not task_info.grader
+        and getattr(backend, "supports_batch", False)
+    ):
+        outcome = _evaluate_batched(
+            task_info, backend, submission_box, run_args, settings,
+            deadline, store, reverse_dependencies,
+        )
+        if isinstance(outcome, Verdict):
+            return outcome
+        test_case_results = outcome
+    else:
+        test_cases_generator = TestCaseManager.iter_test_cases(task_info, store)
+        try:
+            test_case = next(test_cases_generator)
+            while True:
+                if deadline is not None and not test_case.skip:
+                    remaining = deadline - time.monotonic()
+                    # Make sure this test case (and its grader run, if any) fits in
+                    # what is left of the submission budget; otherwise report SE
+                    # instead of being killed mid-way by the platform timeout.
+                    required = _required_case_budget(
+                        task_info, has_batch_grader, settings
+                    )
+                    if remaining < required:
+                        raise JudgeDeadlineExceeded()
 
-            if test_case.skip:
-                test_case_result = TestCaseResult(
-                    subtask=test_case.subtask,
-                    test_case=test_case.test_case,
-                    verdict=Verdict.SK,
-                    score=0.0,
-                    time_used=0.0,
-                    memory_used=0.0,
-                )
-            else:
-                outcome = _judge_case(
-                    test_case=test_case,
-                    task_info=task_info,
-                    backend=backend,
-                    submission_box=submission_box,
-                    run_args=run_args,
-                    grader_box=grader_box,
-                    grader_run_args=grader_run_args,
-                    has_batch_grader=has_batch_grader,
-                    secret_key=secret_key,
-                    settings=settings,
-                )
-                if isinstance(outcome, Verdict):
-                    return outcome
-                test_case_result = outcome
+                if test_case.skip:
+                    test_case_result = TestCaseResult(
+                        subtask=test_case.subtask,
+                        test_case=test_case.test_case,
+                        verdict=Verdict.SK,
+                        score=0.0,
+                        time_used=0.0,
+                        memory_used=0.0,
+                    )
+                else:
+                    outcome = _judge_case(
+                        test_case=test_case,
+                        task_info=task_info,
+                        backend=backend,
+                        submission_box=submission_box,
+                        run_args=run_args,
+                        grader_box=grader_box,
+                        grader_run_args=grader_run_args,
+                        has_batch_grader=has_batch_grader,
+                        secret_key=secret_key,
+                        settings=settings,
+                    )
+                    if isinstance(outcome, Verdict):
+                        return outcome
+                    test_case_result = outcome
 
-            test_case_results.append(test_case_result)
-            send_value = None
-            if (
-                test_case_result.verdict != Verdict.AC
-                and test_case_result.verdict != Verdict.PS
-                and test_case.subtask in reverse_dependencies
-            ):
-                send_value = reverse_dependencies.pop(test_case.subtask)
-            test_case = test_cases_generator.send(send_value)
-    except StopIteration:
-        pass
+                test_case_results.append(test_case_result)
+                send_value = None
+                if (
+                    test_case_result.verdict != Verdict.AC
+                    and test_case_result.verdict != Verdict.PS
+                    and test_case.subtask in reverse_dependencies
+                ):
+                    send_value = reverse_dependencies.pop(test_case.subtask)
+                test_case = test_cases_generator.send(send_value)
+        except StopIteration:
+            pass
 
     end_time = time.perf_counter()
     logger.info(
@@ -249,6 +262,120 @@ def _evaluate(
         end_time - start_time,
     )
     return test_case_results
+
+
+def _evaluate_batched(
+    task_info,
+    backend,
+    submission_box,
+    run_args: List[str],
+    settings: Settings,
+    deadline: Optional[float],
+    store,
+    reverse_dependencies: dict,
+):
+    """Judge a plain batch task one subtask per backend round trip.
+
+    Same verdicts and the same subtask-skip rule as the per-case loop; the
+    only difference is that a subtask's inputs go to the backend together
+    (the Vercel Sandbox backend runs them in one sandbox command).
+    """
+    results: List[TestCaseResult] = []
+    skipped_subtasks = set()
+    for subtask, cases in TestCaseManager.iter_subtask_cases(task_info, store):
+        if subtask in skipped_subtasks:
+            for tc in cases:
+                results.append(
+                    TestCaseResult(
+                        subtask=tc.subtask,
+                        test_case=tc.test_case,
+                        verdict=Verdict.SK,
+                        score=0.0,
+                        time_used=0.0,
+                        memory_used=0.0,
+                    )
+                )
+            continue
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            required = _required_case_budget(task_info, False, settings)
+            if remaining < required:
+                raise JudgeDeadlineExceeded()
+        outcome = _judge_batch(cases, task_info, backend, submission_box, run_args)
+        if isinstance(outcome, Verdict):
+            return outcome
+        results.extend(outcome)
+        if subtask in reverse_dependencies and any(
+            r.verdict != Verdict.AC and r.verdict != Verdict.PS for r in outcome
+        ):
+            skipped_subtasks.update(reverse_dependencies.pop(subtask))
+    return results
+
+
+def _judge_batch(
+    cases,
+    task_info,
+    backend,
+    submission_box,
+    run_args: List[str],
+):
+    """Run every case of one subtask in one backend round trip."""
+    inputs = []
+    for test_case in cases:
+        case_input = test_case.input
+        if not case_input.endswith("\n"):
+            case_input += "\n"  # ensures input has trailing \n
+        inputs.append(case_input)
+    runs = backend.run_batch(
+        submission_box,
+        run_args,
+        inputs,
+        task_info.time_limit,
+        task_info.memory_limit,
+    )
+    if len(runs) != len(cases):
+        logger.error(
+            "batch returned %d results for %d test cases", len(runs), len(cases)
+        )
+        return Verdict.SE
+    results: List[TestCaseResult] = []
+    for test_case, run in zip(cases, runs):
+        status = run.status
+        if status == "OK":
+            verdict = Verdict.AC
+        elif status == "TO":
+            verdict = Verdict.TLE
+        elif status in ("RE", "SG"):
+            verdict = Verdict.RE
+        elif status == "SK":
+            verdict = Verdict.SK
+        else:
+            logger.error(
+                "sandbox failed while running test case %s.%s: %s",
+                test_case.subtask,
+                test_case.test_case,
+                run.message,
+            )
+            return Verdict.SE
+        result = TestCaseResult(
+            subtask=test_case.subtask,
+            test_case=test_case.test_case,
+            verdict=verdict,
+            score=0.0,
+            time_used=min(float(run.time), float(task_info.time_limit)),
+            memory_used=run.max_rss_kb / 1024.0,
+        )
+        if verdict == Verdict.AC:
+            output = normalize_output(run.stdout)
+            target_output = normalize_output(test_case.output or "")
+            if output == target_output:
+                result.verdict = Verdict.AC
+                result.score = 100.0
+            else:
+                result.verdict = Verdict.WA
+                result.score = 0.0
+        results.append(result)
+    return results
 
 
 def _judge_case(

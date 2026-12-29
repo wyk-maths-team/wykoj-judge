@@ -1,0 +1,71 @@
+"""Run one program against many inputs inside a single sandbox session.
+
+Shipped next to ``runner.py`` by the Vercel Sandbox backend.  The judge pays
+one ``run_command`` round trip per subtask instead of one per test case:
+
+    python batch_runner.py <manifest.json>
+
+The manifest holds the same fields as ``WYKOJ_RUN_SPEC`` plus ``inputs`` (a
+list of input texts, sent in one upload).  Each case gets its own temp stdin
+file and runs through ``runner._run_posix``; the results are printed as one
+JSON array, in input order.  Exactly the same per-case limits apply (CPU,
+address space, output size, wall clock).
+"""
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        sys.stderr.write("usage: batch_runner.py <manifest.json>\n")
+        return 2
+    with open(sys.argv[1], encoding="utf-8") as f:
+        manifest = json.load(f)
+    inputs = manifest.pop("inputs", [])
+    max_output = int(manifest.get("max_output") or 4 * 1024 * 1024)
+    cwd = manifest.get("cwd")
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import runner  # the single-run helper, copied next to this file
+
+    results = []
+    for text in inputs:
+        tmpdir = tempfile.mkdtemp(prefix="wykoj-run-")
+        out_path = os.path.join(tmpdir, "stdout")
+        err_path = os.path.join(tmpdir, "stderr")
+        stdin_path = os.path.join(tmpdir, "stdin")
+        try:
+            with open(stdin_path, "w", encoding="utf-8") as f:
+                f.write(text)
+            spec = dict(manifest)
+            spec["stdin_path"] = stdin_path
+            if os.name == "posix":
+                payload = runner._run_posix(spec, cwd, out_path, err_path, max_output)
+            else:
+                payload = runner._run_windows(spec, cwd, out_path, err_path, max_output)
+        except Exception as exc:  # noqa: BLE001 - report as an internal error
+            payload = {
+                "status": "XX",
+                "time": 0.0,
+                "max_rss_kb": 0,
+                "exit_code": -1,
+                "stdout": "",
+                "stderr": "",
+                "truncated": False,
+                "message": "batch runner error: %s: %s" % (type(exc).__name__, exc),
+            }
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        results.append(payload)
+
+    sys.stdout.write(json.dumps(results))
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

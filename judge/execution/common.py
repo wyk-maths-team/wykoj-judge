@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
-from typing import Optional
+from typing import List, Optional
 
 from ..settings import Settings
 from .base import ExecutionResult
@@ -39,6 +39,11 @@ def parse_runner_result(stdout_bytes: bytes, stderr_bytes: bytes = b"") -> Execu
         )
     if not isinstance(payload, dict):
         return ExecutionResult(status="XX", message="invalid runner payload")
+    return result_from_payload(payload)
+
+
+def result_from_payload(payload: dict) -> ExecutionResult:
+    """Decode one ``runner.py`` JSON payload into an ExecutionResult."""
     try:
         out = base64.b64decode(payload.get("stdout") or "").decode("utf-8", "replace")
         err = base64.b64decode(payload.get("stderr") or "").decode("utf-8", "replace")
@@ -53,3 +58,37 @@ def parse_runner_result(stdout_bytes: bytes, stderr_bytes: bytes = b"") -> Execu
         exit_code=int(payload.get("exit_code") or 0),
         message=str(payload.get("message") or ""),
     )
+
+
+def parse_runner_results(
+    stdout_bytes: bytes, stderr_bytes: bytes = b"", expected: int = 0
+) -> List[ExecutionResult]:
+    """Decode the JSON array produced by ``batch_runner.py``.
+
+    Returns one XX result per expected case when the array is missing or
+    malformed, so a broken batch never looks like a wrong answer.
+    """
+    text = (stdout_bytes or b"").decode("utf-8", "replace").strip()
+    failed = [
+        ExecutionResult(
+            status="XX",
+            message="invalid batch runner output: " + (
+                text[-400:] or (stderr_bytes or b"").decode("utf-8", "replace")[-400:]
+            ),
+        )
+        for _ in range(max(1, expected))
+    ]
+    if not text:
+        return failed
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return failed
+    if isinstance(payload, dict):
+        payload = [payload]
+    if not isinstance(payload, list) or (expected and len(payload) != expected):
+        return failed
+    return [
+        result_from_payload(item) if isinstance(item, dict) else failed[0]
+        for item in payload
+    ]

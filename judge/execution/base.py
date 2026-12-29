@@ -56,6 +56,9 @@ class Backend:
     """
 
     name = "base"
+    #: Backends that can run one program against many inputs in a single
+    #: round trip override ``run_batch`` and set this to True.
+    supports_batch = False
 
     def __enter__(self) -> "Backend":
         return self
@@ -86,6 +89,22 @@ class Backend:
         memory_limit: Optional[int] = None,
     ) -> ExecutionResult:
         raise NotImplementedError
+
+    def run_batch(
+        self,
+        box: BoxHandle,
+        argv: List[str],
+        inputs: List[str],
+        time_limit: Optional[float] = None,
+        memory_limit: Optional[int] = None,
+    ) -> List[ExecutionResult]:
+        """Run the same program once per input, in order.
+
+        The default is a plain loop over :meth:`run`; backends with a
+        batching primitive (the Vercel Sandbox) override it to pay their
+        per-command round trip once per subtask instead of once per case.
+        """
+        return [self.run(box, argv, text, time_limit, memory_limit) for text in inputs]
 
     def cleanup(self, box: BoxHandle) -> None:
         """Release resources of a single box (called best-effort)."""
