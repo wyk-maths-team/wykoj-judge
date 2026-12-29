@@ -654,11 +654,22 @@ def test_sandbox_backend_flow(tmp: Path, cases: Path):
             result.status == "OK" and result.stdout.strip() == "5" and state["closed"],
             repr(result),
         )
+        # The source is written by the same shell command that compiles it,
+        # not by a separate fs upload.
+        compile_scripts = [
+            args[1]
+            for command, args, _env, _input in state["commands"]
+            if command == "sh" and len(args) >= 2 and args[0] == "-c"
+            and "code_submission.cpp" in args[1]
+        ]
         check(
             "sandbox shipped runner and sources",
             any(path.endswith("runner.py") for path in state["files"])
-            and any(path.endswith("code_submission.cpp") for path in state["files"]),
-            repr(list(state["files"])),
+            and any(
+                "code_submission.cpp" in script and "g++" in script
+                for script in compile_scripts
+            ),
+            repr(list(state["files"])) + repr(compile_scripts)[:200],
         )
     finally:
         sandbox_sync.create_sandbox = original

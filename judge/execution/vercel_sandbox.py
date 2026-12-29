@@ -13,11 +13,14 @@ Compiled languages need an image/snapshot that contains the compilers; set
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
 import json
 import logging
 import os
 import posixpath
+import shlex
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -85,6 +88,19 @@ class _ProgressStream:
     def data(self):
         return self._tail
 
+def _shell_write_b64(path: str, text: str) -> str:
+    """A POSIX shell snippet that writes ``text`` to ``path``."""
+    data = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    return "printf %s " + data + " | base64 -d > " + shlex.quote(path)
+
+
+def _runner_digest(runner_src: str, batch_src: str) -> str:
+    """Content stamp of the runner scripts, baked into the snapshot env."""
+    return hashlib.sha256(
+        (runner_src + "\0" + batch_src).encode("utf-8")
+    ).hexdigest()[:12]
+
+
 class VercelSandboxBackend(Backend):
     name = "vercel-sandbox"
     supports_batch = True
@@ -144,14 +160,19 @@ class VercelSandboxBackend(Backend):
         self._ctx = self._sandbox_sync.create_sandbox(**kwargs)
         self._box = self._ctx.__enter__()
         created_at = time.perf_counter()
-        self._box.fs.mkdir(ROOT, recursive=True)
         runner_src = Path(RUNNER_PATH).read_text(encoding="utf-8")
         batch_src = Path(BATCH_RUNNER_PATH).read_text(encoding="utf-8")
-        # One archive upload instead of a round trip per file.
-        with self._box.fs.batch() as files:
-            files.write_text(posixpath.join(ROOT, "runner.py"), runner_src)
-            files.write_text(posixpath.join(ROOT, "batch_runner.py"), batch_src)
-        setup_done = time.perf_counter()
+        digest = _runner_digest(runner_src, batch_src)
+        if os.environ.get("VERCEL_SANDBOX_PREBUILT_RUNNERS") == digest:
+            # The snapshot already carries ROOT and both runner scripts.
+            setup_done = time.perf_counter()
+        else:
+            self._box.fs.mkdir(ROOT, recursive=True)
+            # One archive upload instead of a round trip per file.
+            with self._box.fs.batch() as files:
+                files.write_text(posixpath.join(ROOT, "runner.py"), runner_src)
+                files.write_text(posixpath.join(ROOT, "batch_runner.py"), batch_src)
+            setup_done = time.perf_counter()
 
         cache_key = (
             self.settings.vercel_sandbox_snapshot_id
@@ -159,7 +180,19 @@ class VercelSandboxBackend(Backend):
             or ""
         )
         cached = _TOOLCHAIN_CACHE.get(cache_key)
-        if cached is not None:
+        preset = os.environ.get("VERCEL_SANDBOX_TOOLCHAIN")
+        if preset:
+            # Baked into the snapshot: skip the probe round trip entirely.
+            try:
+                parsed = json.loads(preset)
+                if isinstance(parsed, dict) and parsed:
+                    self._found = {str(k): str(v) for k, v in parsed.items()}
+                    _TOOLCHAIN_CACHE[cache_key] = dict(self._found)
+            except ValueError:
+                logger.warning("VERCEL_SANDBOX_TOOLCHAIN is not valid JSON")
+        if self._found:
+            pass
+        elif cached is not None:
             self._found = dict(cached)
         else:
             probe = (
@@ -268,15 +301,10 @@ class VercelSandboxBackend(Backend):
             box.meta["created"] = True
             return [self._python, names[0]]
 
-        # Compiled languages need the source on disk before the compile command.
-        upload_started = time.perf_counter()
-        self._box.fs.mkdir(box.workdir, recursive=True)
-        box.meta["created"] = True
-        with self._box.fs.batch() as files:
-            for path, code in pending.items():
-                files.write_text(path, code)
-        upload_done = time.perf_counter()
-
+        # Compiled languages: the sources, an optional header shim and the
+        # compiler command travel in ONE sandbox command.  Previously this was
+        # three round trips (mkdir, upload, compile) whose API latency alone
+        # exceeded the time it takes g++ to compile a small program.
         compiler = self._sandbox_compiler(language)
         if compiler is None:
             raise CompilerUnavailableError(
@@ -287,21 +315,30 @@ class VercelSandboxBackend(Backend):
 
         executable = posixpath.join(box.workdir, "program")
         shim_dir = None
+        shim: Optional[tuple] = None
         if language in (Language.c, Language.cpp) and commands.is_zig(compiler):
-            shim_dir = posixpath.join(box.workdir, "include", "bits")
-            self._box.fs.mkdir(shim_dir, recursive=True)
-            self._box.fs.write_text(
-                posixpath.join(shim_dir, "stdc++.h"), commands.BITS_STDCPP_SHIM
+            shim = (
+                posixpath.join(box.workdir, "include", "bits", "stdc++.h"),
+                commands.BITS_STDCPP_SHIM,
             )
             shim_dir = posixpath.join(box.workdir, "include")
 
         argv = commands.compile_argv(language.value, compiler, names, executable, shim_dir)
         cache = posixpath.join(ROOT, "zig-cache")
+
+        parts = ["set -e", "mkdir -p " + shlex.quote(box.workdir)]
+        if shim is not None:
+            parts.append("mkdir -p " + shlex.quote(posixpath.dirname(shim[0])))
+            parts.append(_shell_write_b64(shim[0], shim[1]))
+        for path, code in pending.items():
+            parts.append(_shell_write_b64(path, code))
+        parts.append("exec " + " ".join(shlex.quote(a) for a in argv))
+
+        compile_started = time.perf_counter()
         try:
             proc = self._box.run_command(
-                argv[0],
-                argv[1:],
-                cwd=box.workdir,
+                "sh",
+                ["-c", "\n".join(parts)],
                 env={
                     "HOME": box.workdir,
                     "TMPDIR": box.workdir,
@@ -314,12 +351,11 @@ class VercelSandboxBackend(Backend):
             )
         except Exception as exc:
             raise CompilerUnavailableError(f"compiler could not run: {exc}")
+        box.meta["created"] = True
         compile_done = time.perf_counter()
         logger.info(
-            "sandbox compile took %.2fs (upload %.2fs, compiler %.2fs)",
-            compile_done - upload_started,
-            upload_done - upload_started,
-            compile_done - upload_done,
+            "sandbox compile took %.2fs (one command: write sources + compile)",
+            compile_done - compile_started,
         )
 
         if proc.returncode != 0:

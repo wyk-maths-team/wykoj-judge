@@ -32,11 +32,14 @@ def run_submission(
     slot: Optional[int] = None,
     deadline: Optional[float] = None,
     store: Optional[TestCaseStore] = None,
+    on_outcome=None,
 ) -> Union[Verdict, List[TestCaseResult]]:
     """Judge one submission, returning a Verdict or per-test results.
 
     Never raises: any infrastructure problem becomes Verdict.SE so that the
-    frontend always receives a final verdict.
+    frontend always receives a final verdict.  ``on_outcome`` is called with
+    the verdict before the execution backend is torn down, so the report does
+    not wait for the sandbox destroy.
     """
     settings = settings or get_settings()
     if deadline is None:
@@ -60,21 +63,21 @@ def run_submission(
         )
 
     store = store or _default_store(settings)
+    backend = None
     try:
         # The test-case downloads are latency-bound; start them before the
         # execution backend so they overlap with sandbox creation and compile.
         prefetch = start_prefetch(judge_request, store)
         backend = make_backend(settings, slot=slot)
-        with backend:
-            outcome = evaluate(
-                judge_request,
-                backend,
-                settings,
-                deadline=deadline,
-                store=store,
-                on_progress=on_progress,
-                prefetch=prefetch,
-            )
+        outcome = evaluate(
+            judge_request,
+            backend,
+            settings,
+            deadline=deadline,
+            store=store,
+            on_progress=on_progress,
+            prefetch=prefetch,
+        )
     except Exception:
         logger.exception(
             "unexpected error while judging submission %s",
@@ -82,6 +85,23 @@ def run_submission(
         )
         outcome = Verdict.SE
     finally:
+        # Report first: the verdict should not wait for the sandbox destroy.
+        if on_outcome is not None:
+            try:
+                on_outcome(outcome)
+            except Exception:
+                logger.exception(
+                    "could not report submission %s",
+                    judge_request.submission.id,
+                )
+        if backend is not None:
+            try:
+                backend.close()
+            except Exception:
+                logger.exception(
+                    "could not close the judging backend for submission %s",
+                    judge_request.submission.id,
+                )
         if progress_state["session"] is not None:
             progress_state["session"].close()
     return outcome
@@ -90,8 +110,13 @@ def run_submission(
 def judge(judge_request: JudgeRequest, process_id: int) -> None:
     """Queue-worker entry point: judge and report one submission."""
     settings = get_settings()
-    outcome = run_submission(judge_request, settings, slot=process_id)
-    if not report_outcome(judge_request, outcome, settings):
+    state = {}
+
+    def report(outcome) -> None:
+        state["reported"] = report_outcome(judge_request, outcome, settings)
+
+    run_submission(judge_request, settings, slot=process_id, on_outcome=report)
+    if not state.get("reported"):
         logger.error(
             "process %s: could not report submission %s",
             process_id,
@@ -105,6 +130,13 @@ def handle_submission(
     store: Optional[TestCaseStore] = None,
 ) -> dict:
     """Inline (serverless) entry point: judge and report before returning."""
-    outcome = run_submission(judge_request, settings, slot=None, store=store)
-    reported = report_outcome(judge_request, outcome, settings)
+    state = {}
+
+    def report(outcome) -> None:
+        state["reported"] = report_outcome(judge_request, outcome, settings)
+
+    outcome = run_submission(
+        judge_request, settings, slot=None, store=store, on_outcome=report
+    )
+    reported = bool(state.get("reported"))
     return {"success": reported, **summarize(outcome)}
