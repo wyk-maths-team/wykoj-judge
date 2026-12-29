@@ -544,6 +544,7 @@ class VercelSandboxBackend(Backend):
         )
         stdout_buf = io.BytesIO()
         stderr_sink = _ProgressStream(on_progress)
+        command_started = time.perf_counter()
         try:
             self._box.run_command(
                 self._python,
@@ -564,9 +565,17 @@ class VercelSandboxBackend(Backend):
                 )
                 for _ in inputs
             ]
-        return parse_runner_results(
+        command_done = time.perf_counter()
+        results = parse_runner_results(
             stdout_buf.getvalue(), stderr_sink.data(), expected=len(inputs)
         )
+        logger.info(
+            "batch chunk: %d cases, command %.2fs, parse %.2fs",
+            len(inputs),
+            command_done - command_started,
+            time.perf_counter() - command_done,
+        )
+        return results
 
     # -- cleanup -----------------------------------------------------------
 
