@@ -49,7 +49,7 @@ def run_submission(
         final = total is not None and done >= total
         if done == progress_state["last_done"] and done != 0:
             return
-        if not final and done != 0 and now - progress_state["last_sent"] < 0.5:
+        if not final and done != 0 and now - progress_state["last_sent"] < 0.15:
             return
         progress_state["last_done"] = done
         progress_state["last_sent"] = now
