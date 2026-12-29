@@ -506,7 +506,7 @@ class VercelSandboxBackend(Backend):
             worker = None
             if index + 1 < len(chunks):
                 worker = threading.Thread(
-                    target=prepare, args=(index + 1), name="batch-manifest", daemon=True
+                    target=prepare, args=(index + 1,), name="batch-manifest", daemon=True
                 )
                 worker.start()
 
