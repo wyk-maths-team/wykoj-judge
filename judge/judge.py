@@ -9,7 +9,7 @@ from typing import List, Optional, Union
 from .engine import evaluate, start_prefetch
 from .execution import make_backend
 from .models import JudgeRequest, TestCaseResult
-from .reporting import make_session, report_outcome, report_progress, summarize
+from .reporting import ProgressReporter, report_outcome, summarize
 from .settings import Settings, get_settings
 from .test_cases import TestCaseStore
 from .verdict import Verdict
@@ -45,7 +45,8 @@ def run_submission(
     if deadline is None:
         deadline = time.monotonic() + settings.max_job_seconds
     outcome: Union[Verdict, List[TestCaseResult]] = Verdict.SE
-    progress_state = {"session": None, "last_sent": 0.0, "last_done": -1}
+    progress_state = {"last_sent": 0.0, "last_done": -1}
+    reporter = ProgressReporter(judge_request, settings)
 
     def on_progress(done: int, total) -> None:
         now = time.monotonic()
@@ -56,11 +57,9 @@ def run_submission(
             return
         progress_state["last_done"] = done
         progress_state["last_sent"] = now
-        if progress_state["session"] is None:
-            progress_state["session"] = make_session(settings.secret_key)
-        report_progress(
-            judge_request, done, total, settings, session=progress_state["session"]
-        )
+        # Never block the judging loop on a progress report: the frontend
+        # may be a cross-region round trip away.
+        reporter.submit(done, total)
 
     store = store or _default_store(settings)
     backend = None
@@ -85,6 +84,9 @@ def run_submission(
         )
         outcome = Verdict.SE
     finally:
+        # Stop the progress stream first so no stale progress lands after
+        # the final verdict.
+        reporter.close()
         # Report first: the verdict should not wait for the sandbox destroy.
         if on_outcome is not None:
             try:
@@ -102,8 +104,6 @@ def run_submission(
                     "could not close the judging backend for submission %s",
                     judge_request.submission.id,
                 )
-        if progress_state["session"] is not None:
-            progress_state["session"].close()
     return outcome
 
 

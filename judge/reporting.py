@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from typing import List, Optional, Union
+import threading
+from typing import List, Optional, Tuple, Union
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -96,6 +97,56 @@ def report_outcome(
     finally:
         if own_session:
             session.close()
+
+
+class ProgressReporter:
+    """Coalescing background progress reports.
+
+    The judging loop must never wait on the frontend: a report can be a
+    cross-region round trip.  A single worker thread posts the newest
+    (done, total) value; values produced while a post is in flight replace
+    each other, because the frontend only shows the latest one.
+    """
+
+    def __init__(self, judge_request: JudgeRequest, settings: Settings):
+        self._judge_request = judge_request
+        self._settings = settings
+        self._cond = threading.Condition()
+        self._latest: Optional[Tuple[int, object]] = None
+        self._closed = False
+        self._session = make_session(settings.secret_key)
+        self._thread = threading.Thread(
+            target=self._run, name="progress-report", daemon=True
+        )
+        self._thread.start()
+
+    def submit(self, done: int, total) -> None:
+        with self._cond:
+            self._latest = (int(done), total)
+            self._cond.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while self._latest is None and not self._closed:
+                    self._cond.wait(timeout=1.0)
+                if self._latest is None:
+                    if self._closed:
+                        break
+                    continue
+                done, total = self._latest
+                self._latest = None
+            report_progress(
+                self._judge_request, done, total, self._settings,
+                session=self._session,
+            )
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+        self._thread.join(timeout=1.0)
+        self._session.close()
 
 
 def report_progress(
