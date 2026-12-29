@@ -52,6 +52,11 @@ COMPILE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # The probe costs a round trip on every submission; the answer only depends
 # on the snapshot, which never changes.
 _TOOLCHAIN_CACHE: Dict[str, Dict[str, str]] = {}
+# Warm sandboxes kept per function instance: creating one costs ~1 s, so the
+# next submission on the same instance reuses it instead of a new one.
+_IDLE_POOL: List["VercelSandboxBackend"] = []
+_IDLE_LOCK = threading.Lock()
+_IDLE_MAX = 1
 # Test cases run per sandbox command.  Bounded so one long subtask cannot
 # exceed the function wall-clock limit in a single unkillable round trip.
 BATCH_CHUNK = 64
@@ -246,12 +251,60 @@ class VercelSandboxBackend(Backend):
             probe_done - setup_done,
         )
 
-    def close(self) -> None:
+    @classmethod
+    def acquire(cls, settings: Settings) -> "VercelSandboxBackend":
+        """Return an idle sandbox of this instance, or create a new one."""
+        while True:
+            with _IDLE_LOCK:
+                backend = _IDLE_POOL.pop() if _IDLE_POOL else None
+            if backend is None:
+                break
+            if backend._revive():
+                return backend
+            backend._destroy()
+        return cls(settings)
+
+    def _revive(self) -> bool:
+        """Reuse check: the sandbox must still answer, and gets a new lease."""
+        if self._box is None:
+            return False
+        try:
+            self._box.run_command(
+                "sh", ["-c", "true"], capture_output=True, kill_after=10
+            )
+        except Exception as exc:  # pragma: no cover - lifecycle dependent
+            logger.info("idle sandbox is gone: %s", exc)
+            return False
+        try:
+            timeout = self.settings.vercel_sandbox_timeout or (
+                self.settings.max_job_seconds + 90.0
+            )
+            self._box.extend_execution_time_limit(float(timeout))
+        except Exception:  # pragma: no cover - best effort
+            logger.warning("could not extend the sandbox time limit")
+        return True
+
+    def _clean_workdirs(self) -> None:
+        """Drop this submission's working directories before parking."""
+        dirs = [box.workdir for box in self._boxes]
+        self._boxes = []
+        if not dirs or self._box is None:
+            return
+        try:
+            self._box.run_command(
+                "sh",
+                ["-c", "rm -rf " + " ".join(shlex.quote(d) for d in dirs)],
+                capture_output=True,
+                kill_after=30,
+            )
+        except Exception as exc:  # pragma: no cover - best effort
+            logger.warning("sandbox workdir cleanup failed: %s", exc)
+
+    def _destroy(self) -> None:
         ctx, self._ctx = self._ctx, None
         box, self._box = self._box, None
         if ctx is None:
             return
-        started = time.perf_counter()
         try:
             if box is not None and hasattr(box, "destroy"):
                 # destroy() stops the sandbox and deletes it in one request;
@@ -262,6 +315,18 @@ class VercelSandboxBackend(Backend):
                 ctx.__exit__(None, None, None)
         except Exception as exc:  # pragma: no cover - network/SDK dependent
             raise JudgeCleanupError(f"failed to clean up sandbox: {exc}")
+
+    def close(self) -> None:
+        if self._ctx is None:
+            return
+        if self._box is not None and os.environ.get("VERCEL_SANDBOX_REUSE", "1") != "0":
+            self._clean_workdirs()
+            with _IDLE_LOCK:
+                if len(_IDLE_POOL) < _IDLE_MAX and self._box is not None:
+                    _IDLE_POOL.append(self)
+                    return
+        started = time.perf_counter()
+        self._destroy()
         logger.info("sandbox close took %.2fs", time.perf_counter() - started)
 
     # -- boxes -------------------------------------------------------------

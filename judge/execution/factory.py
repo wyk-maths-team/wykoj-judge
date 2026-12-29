@@ -72,7 +72,7 @@ def make_backend(settings: Settings, slot: Optional[int] = None) -> Backend:
     if name == "vercel-sandbox":
         from .vercel_sandbox import VercelSandboxBackend
 
-        return VercelSandboxBackend(settings)
+        return VercelSandboxBackend.acquire(settings)
     from .direct import DirectBackend
 
     return DirectBackend(settings)
