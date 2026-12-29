@@ -18,17 +18,27 @@ import os
 import shutil
 import sys
 import tempfile
+import time
+
+
+def _mark(label: str, started: float) -> None:
+    """Timing marker on stderr (ignored by the judge's progress parser)."""
+    sys.stderr.write("T %s %.0fms\n" % (label, (time.perf_counter() - started) * 1000))
+    sys.stderr.flush()
 
 
 def main() -> int:
     if len(sys.argv) < 2:
         sys.stderr.write("usage: batch_runner.py <manifest.json>\n")
         return 2
+    read_started = time.perf_counter()
     with open(sys.argv[1], "rb") as f:
         raw = f.read()
     if raw[:2] == b"\x1f\x8b":
         # The judge gzips the manifest: test inputs can be hundreds of MB.
         raw = gzip.decompress(raw)
+    _mark("read", read_started)
+    split_started = time.perf_counter()
     # A one-line JSON header followed by the inputs as raw UTF-8 bytes (or the
     # older form with an "inputs" list).
     header, _sep, body = raw.partition(b"\n")
@@ -42,6 +52,7 @@ def main() -> int:
         for size in sizes:
             inputs.append(body[pos:pos + size].decode("utf-8", "replace"))
             pos += size
+    _mark("split", split_started)
     files = manifest.pop("files", {}) or {}
     max_output = int(manifest.get("max_output") or 32 * 1024 * 1024)
     cwd = manifest.get("cwd")
@@ -60,6 +71,7 @@ def main() -> int:
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
 
+    run_started = time.perf_counter()
     results = []
     tmpdir = tempfile.mkdtemp(prefix="wykoj-run-")
     out_path = os.path.join(tmpdir, "stdout")
@@ -92,9 +104,12 @@ def main() -> int:
         sys.stderr.write("P %d %d\n" % (len(results), len(inputs)))
         sys.stderr.flush()
     shutil.rmtree(tmpdir, ignore_errors=True)
+    _mark("run", run_started)
 
+    dump_started = time.perf_counter()
     sys.stdout.write(json.dumps(results))
     sys.stdout.flush()
+    _mark("dumps", dump_started)
     return 0
 
 

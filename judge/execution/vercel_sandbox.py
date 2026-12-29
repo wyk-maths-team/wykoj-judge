@@ -577,6 +577,9 @@ class VercelSandboxBackend(Backend):
                 for _ in inputs
             ]
         command_done = time.perf_counter()
+        tail = stderr_sink.data()[-600:].decode("utf-8", "replace").strip()
+        if "T " in tail:
+            logger.info("batch sandbox marks: %s", tail.replace("\n", " | "))
         results = parse_runner_results(
             stdout_buf.getvalue(), stderr_sink.data(), expected=len(inputs)
         )
