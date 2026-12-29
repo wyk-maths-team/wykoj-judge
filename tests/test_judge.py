@@ -644,6 +644,9 @@ def test_sandbox_backend_flow(tmp: Path, cases: Path):
 
     original = sandbox_sync.create_sandbox
     sandbox_sync.create_sandbox = lambda **kwargs: FakeCtx()
+    # The fake sandbox cannot be parked: keep destroy-on-close for this test.
+    previous_reuse = os.environ.get("VERCEL_SANDBOX_REUSE")
+    os.environ["VERCEL_SANDBOX_REUSE"] = "0"
     try:
         settings = make_settings(tmp, cases, "http://127.0.0.1:1")
         settings.vercel_sandbox_snapshot_id = "snap_test"
@@ -676,6 +679,10 @@ def test_sandbox_backend_flow(tmp: Path, cases: Path):
         )
     finally:
         sandbox_sync.create_sandbox = original
+        if previous_reuse is None:
+            os.environ.pop("VERCEL_SANDBOX_REUSE", None)
+        else:
+            os.environ["VERCEL_SANDBOX_REUSE"] = previous_reuse
 
 
 def main():
