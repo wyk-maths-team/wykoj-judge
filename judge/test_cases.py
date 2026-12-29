@@ -427,7 +427,7 @@ class TestCaseStore:
         task_id: str,
         names: Iterable[str],
         workers: Optional[int] = None,
-        max_bytes: int = 200 * 1024 * 1024,
+        max_bytes: Optional[int] = None,
     ) -> int:
         """Download the given test-case files in parallel (remote mode only)."""
         if self._repo() is None or self._local_task_dir(task_id) is not None:
@@ -450,6 +450,16 @@ class TestCaseStore:
             return 0
         if workers is None:
             workers = int(self.settings.test_cases_prefetch_workers or 24)
+        if max_bytes is None:
+            max_bytes = int(
+                self.settings.test_cases_prefetch_max_bytes or 512 * 1024 * 1024
+            )
+        # Each worker holds a whole file in memory: fewer in flight when the
+        # task's data is large, rather than skipping the prefetch entirely.
+        if total > 160 * 1024 * 1024:
+            workers = min(workers, 8)
+        elif total > 64 * 1024 * 1024:
+            workers = min(workers, 16)
         if total > max_bytes:
             logger.info(
                 "prefetch skipped for %s: %.1f MB exceeds the %d MB limit",

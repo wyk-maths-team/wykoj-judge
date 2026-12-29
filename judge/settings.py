@@ -109,6 +109,9 @@ class Settings:
     test_cases_refresh_seconds: int = 300
     # Per-file downloads are latency-bound: one thread per file up to this cap.
     test_cases_prefetch_workers: int = 64
+    # Above this total size the prefetch is skipped (files are then loaded
+    # lazily, one at a time, inside the judging loop).
+    test_cases_prefetch_max_bytes: int = 512 * 1024 * 1024
 
     # Optional prepared image/snapshot for the Vercel Sandbox backend.  Compiled
     # languages need one that ships gcc/g++/ocamlopt.
@@ -167,6 +170,9 @@ def load_settings() -> Settings:
     s.test_cases_prefetch_workers = _env_number(
         "TEST_CASES_PREFETCH_WORKERS", 64, int
     )
+    s.test_cases_prefetch_max_bytes = _env_number(
+        "TEST_CASES_PREFETCH_MAX_MB", 512, int
+    ) * 1024 * 1024
 
     s.vercel_sandbox_snapshot_id = _env("VERCEL_SANDBOX_SNAPSHOT_ID")
     s.vercel_sandbox_image = _env("VERCEL_SANDBOX_IMAGE")
