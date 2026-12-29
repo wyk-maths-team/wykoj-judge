@@ -16,13 +16,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import List, Optional
 
 from .. import extensions
 from ..language import Language
 from ..models import SourceFile
-from ..settings import Settings
+from ..settings import REPO_ROOT, Settings
 from . import commands
 from .base import (
     Backend,
@@ -36,6 +38,38 @@ from .common import parse_runner_result, wall_limit_for
 logger = logging.getLogger(__name__)
 
 RUNNER_PATH = str(Path(__file__).resolve().parent / "runner.py")
+
+_zig_cache_lock = threading.Lock()
+
+
+def _zig_global_cache(settings: Settings) -> str:
+    """Writable Zig global cache for this instance.
+
+    When the deployment ships a prewarmed cache (scripts/prewarm_zig.py runs at
+    build time), copy it into the work directory once so cold instances do not
+    have to build libc++ from source on the first C++ submission.
+    """
+    work = os.path.abspath(settings.work_directory())
+    target = os.path.join(work, "zig-global-cache")
+    marker = os.path.join(target, ".prewarm-done")
+    bundled = os.path.join(str(REPO_ROOT), "zig-cache-prewarm")
+    with _zig_cache_lock:
+        if os.path.isfile(marker):
+            return target
+        os.makedirs(work, exist_ok=True)
+        if os.path.isdir(bundled):
+            try:
+                shutil.copytree(bundled, target, dirs_exist_ok=True)
+                logger.info("seeded zig cache from prewarmed build cache")
+            except OSError as exc:
+                logger.warning("could not copy prewarmed zig cache: %s", exc)
+        os.makedirs(target, exist_ok=True)
+        try:
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write("1")
+        except OSError:
+            pass
+        return target
 
 # A small, predictable environment for compiling; Zig needs writable cache dirs.
 _COMPILE_ENV_KEYS = (
@@ -54,15 +88,15 @@ _COMPILE_ENV_KEYS = (
 )
 
 
-def _compile_env(workdir: str, cache_dir: str) -> dict:
+def _compile_env(workdir: str, zig_global_cache: str, zig_local_cache: str) -> dict:
     env = {k: os.environ[k] for k in _COMPILE_ENV_KEYS if k in os.environ}
     env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     env["HOME"] = workdir
     env["TMPDIR"] = workdir
     env["TMP"] = workdir
     env["TEMP"] = workdir
-    env["ZIG_GLOBAL_CACHE_DIR"] = cache_dir
-    env["ZIG_LOCAL_CACHE_DIR"] = cache_dir
+    env["ZIG_GLOBAL_CACHE_DIR"] = zig_global_cache
+    env["ZIG_LOCAL_CACHE_DIR"] = zig_local_cache
     env["PYTHONUTF8"] = "1"
     return env
 
@@ -132,10 +166,18 @@ class DirectBackend(Backend):
             shim_dir = commands.write_cpp_shim(os.path.join(box.workdir, "include"))
 
         argv = commands.compile_argv(language.value, compiler, written, exe, shim_dir)
-        # Share the Zig cache between submissions on the same instance: the
-        # first compile is expensive, later ones are cached on disk.
-        cache_dir = os.path.join(self.settings.work_directory(), "zig-cache")
-        env = _compile_env(box.workdir, cache_dir)
+        # Share the Zig cache between submissions on the same instance (and
+        # seed it from the build-time cache when one was shipped).
+        if commands.is_zig(compiler):
+            global_cache = _zig_global_cache(self.settings)
+            # The local cache is per compilation, so stale entries can never
+            # make Zig rebuild its standard library.
+            local_cache = os.path.join(box.workdir, ".zig-local-cache")
+        else:
+            shared = os.path.join(self.settings.work_directory(), "zig-cache")
+            global_cache = local_cache = shared
+        env = _compile_env(box.workdir, global_cache, local_cache)
+        compile_started = time.perf_counter()
         try:
             proc = subprocess.run(
                 argv,
@@ -165,6 +207,12 @@ class DirectBackend(Backend):
             raise CompilerUnavailableError(
                 f"compiler did not produce an executable: {' '.join(argv)}"
             )
+        logger.info(
+            "compiled %s in %.2fs using %s",
+            language.value,
+            time.perf_counter() - compile_started,
+            os.path.basename(compiler[0]),
+        )
         return [exe]
 
     # -- execution ---------------------------------------------------------

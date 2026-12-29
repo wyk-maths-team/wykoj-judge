@@ -8,6 +8,7 @@ interactive graders and subtask dependency skipping.
 from __future__ import annotations
 
 import logging
+import re
 import time
 import uuid
 from pathlib import Path
@@ -33,6 +34,7 @@ from .verdict import Verdict
 logger = logging.getLogger(__name__)
 
 PACKAGE_DIR = Path(__file__).resolve().parent
+_TEST_FILE_RE = re.compile(r"^\d+\.\d+\.(?:in|out)$")
 
 
 class JudgeDeadlineExceeded(Exception):
@@ -154,10 +156,32 @@ def _evaluate(
             logger.error("grader compilation failed: %s", exc)
             return Verdict.SE
 
+    logger.info(
+        "submission %s: compile phase took %.2fs",
+        submission.id,
+        time.perf_counter() - start_time,
+    )
+
     # ---- run every test case --------------------------------------------
     logger.info("judging submission %s for task %s", submission.id, task_info.task_id)
     test_case_results: List[TestCaseResult] = []
     store = store or TestCaseStore(settings)
+
+    # Per-file GitHub downloads are latency-bound: prefetch this task's test
+    # files in parallel instead of one by one inside the judging loop.
+    prefetch = getattr(store, "prefetch", None)
+    if prefetch is not None:
+        try:
+            names = store.list_files(task_info.task_id)
+            wanted = [name for name in names if _TEST_FILE_RE.match(name)]
+            if task_info.grader:
+                wanted = [name for name in wanted if name.endswith(".in")]
+            prefetch(task_info.task_id, wanted)
+        except TestCasesNotFound:
+            raise
+        except Exception as exc:  # pragma: no cover - network dependent
+            logger.warning("test-case prefetch failed: %s", exc)
+
     reverse_dependencies: dict = {}
     if task_info.dependencies:
         for st, dependencies in task_info.dependencies.items():

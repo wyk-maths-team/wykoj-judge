@@ -15,7 +15,8 @@ import logging
 import os
 import threading
 import time
-from typing import Optional, Set, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Dict, Iterable, Optional, Set, Tuple
 
 import requests
 
@@ -82,6 +83,7 @@ class TestCaseStore:
     def __init__(self, settings: Optional[Settings] = None):
         self.settings = settings or get_settings()
         self._lock = threading.Lock()
+        self._file_locks: Dict[str, threading.Lock] = {}
         self._local_dir = self.settings.test_cases_dir or str(REPO_ROOT / "test_cases")
 
     # -- helpers -----------------------------------------------------------
@@ -132,6 +134,14 @@ class TestCaseStore:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(meta, f)
         os.replace(tmp, path)
+
+    def _file_lock(self, key: str) -> threading.Lock:
+        with self._lock:
+            lock = self._file_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._file_locks[key] = lock
+            return lock
 
     # -- GitHub listing ----------------------------------------------------
 
@@ -264,7 +274,7 @@ class TestCaseStore:
         sha = str(entry.get("sha") or "")
         sha_path = path + ".sha"
 
-        with self._lock:
+        with self._file_lock(f"{task_id}/{name}"):
             if os.path.isfile(path) and sha:
                 try:
                     with open(sha_path, "r", encoding="utf-8") as f:
@@ -290,7 +300,7 @@ class TestCaseStore:
                 )
             data = response.content
             os.makedirs(task_cache, exist_ok=True)
-            tmp = path + ".tmp"
+            tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
             with open(tmp, "wb") as f:
                 f.write(data)
             os.replace(tmp, path)
@@ -298,6 +308,67 @@ class TestCaseStore:
                 with open(sha_path, "w", encoding="utf-8") as f:
                     f.write(sha)
             return data.decode("utf-8", "replace")
+
+    def prefetch(
+        self,
+        task_id: str,
+        names: Iterable[str],
+        workers: int = 8,
+        max_bytes: int = 200 * 1024 * 1024,
+    ) -> int:
+        """Download the given test-case files in parallel (remote mode only)."""
+        if self._repo() is None or self._local_task_dir(task_id) is not None:
+            return 0
+        meta = self._listing(task_id)
+        if meta is None:
+            return 0
+        files = meta.get("files", {})
+        wanted = []
+        total = 0
+        for name in names:
+            entry = files.get(name)
+            if not entry:
+                continue
+            wanted.append(name)
+            size = entry.get("size")
+            if isinstance(size, (int, float)):
+                total += int(size)
+        if not wanted:
+            return 0
+        if total > max_bytes:
+            logger.info(
+                "prefetch skipped for %s: %.1f MB exceeds the %d MB limit",
+                task_id,
+                total / 1048576,
+                max_bytes // 1048576,
+            )
+            return 0
+
+        started = time.time()
+
+        def _one(file_name: str):
+            try:
+                self.read_file(task_id, file_name)
+                return None
+            except Exception as exc:  # pragma: no cover - network dependent
+                return f"{file_name}: {exc}"
+
+        failures = []
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(wanted)))) as pool:
+            for error in pool.map(_one, wanted):
+                if error:
+                    failures.append(error)
+        logger.info(
+            "prefetched %d/%d test-case files for %s in %.2fs (%.1f MB)",
+            len(wanted) - len(failures),
+            len(wanted),
+            task_id,
+            time.time() - started,
+            total / 1048576,
+        )
+        if failures:
+            logger.warning("prefetch failures for %s: %s", task_id, "; ".join(failures[:5]))
+        return len(wanted) - len(failures)
 
     def pull(self) -> bool:
         """Invalidate cached listings; used by /pull_test_cases."""
