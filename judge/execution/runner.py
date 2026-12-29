@@ -128,6 +128,19 @@ def _run_posix(spec, cwd, out_path, err_path, max_output):
                 end = 1024
             os.closerange(3, end)
 
+            # The Vercel Sandbox backend cannot stream stdin reliably (the
+            # SDK's stdin write races the process); it writes the input to a
+            # file inside the sandbox and names it in the spec.
+            stdin_path = spec.get("stdin_path")
+            if stdin_path:
+                try:
+                    fd = os.open(stdin_path, os.O_RDONLY)
+                    os.dup2(fd, 0)
+                    if fd > 2:
+                        os.close(fd)
+                except OSError:
+                    pass
+
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             fsize = int(max_output) + 1024 * 1024
             resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
@@ -278,12 +291,18 @@ def _run_windows(spec, cwd, out_path, err_path, max_output):
     wall_limit = spec.get("wall_limit", 30.0)
 
     start = time.monotonic()
+    stdin_file = None
+    if spec.get("stdin_path"):
+        try:
+            stdin_file = open(spec["stdin_path"], "rb")
+        except OSError:
+            stdin_file = None
     with open(out_path, "wb") as out_f, open(err_path, "wb") as err_f:
         proc = subprocess.Popen(
             argv,
             cwd=cwd,
             env=_windows_env(),
-            stdin=None,
+            stdin=stdin_file,
             stdout=out_f,
             stderr=err_f,
         )

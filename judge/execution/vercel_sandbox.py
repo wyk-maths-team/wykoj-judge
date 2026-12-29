@@ -233,6 +233,12 @@ class VercelSandboxBackend(Backend):
             return ExecutionResult(status="XX", message="no Python interpreter in the sandbox")
 
         wall_limit = wall_limit_for(time_limit, self.settings)
+        # The SDK's run_command(input=...) is unreliable here: the stdin write
+        # can 404 after the process has started and is silently treated as
+        # "process ended", so submissions saw an empty stdin.  Put the input
+        # in a file inside the sandbox and let runner.py redirect from it.
+        stdin_path = posixpath.join(box.workdir, "stdin.txt")
+        self._box.fs.write_text(stdin_path, stdin_text)
         spec = json.dumps(
             {
                 "argv": list(argv),
@@ -241,6 +247,7 @@ class VercelSandboxBackend(Backend):
                 "memory_limit_mb": memory_limit,
                 "wall_limit": wall_limit,
                 "max_output": self.settings.max_output_bytes,
+                "stdin_path": stdin_path,
             }
         )
         try:
@@ -249,7 +256,6 @@ class VercelSandboxBackend(Backend):
                 [posixpath.join(ROOT, "runner.py")],
                 cwd=box.workdir,
                 env={"WYKOJ_RUN_SPEC": spec, "PATH": COMPILE_PATH},
-                input=stdin_text.encode("utf-8"),
                 capture_output=True,
                 kill_after=wall_limit + 15.0,
             )
