@@ -13,6 +13,7 @@ Compiled languages need an image/snapshot that contains the compilers; set
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -50,6 +51,39 @@ _TOOLCHAIN_CACHE: Dict[str, Dict[str, str]] = {}
 # exceed the function wall-clock limit in a single unkillable round trip.
 BATCH_CHUNK = 64
 
+
+class _ProgressStream:
+    """Binary stderr sink for batch_runner: parses ``P <done> <total>`` lines.
+
+    Written to by the SDK while the sandbox command is still running, so the
+    per-case progress reaches the judge before the batch finishes.
+    """
+
+    def __init__(self, on_progress):
+        self._on_progress = on_progress
+        self._buf = b""
+        self._tail = b""
+
+    def write(self, data):
+        if not data:
+            return
+        self._tail = (self._tail + data)[-2000:]
+        if self._on_progress is None:
+            return
+        self._buf += data
+        while b"\n" in self._buf:
+            line, self._buf = self._buf.split(b"\n", 1)
+            line = line.strip()
+            if line.startswith(b"P "):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    self._on_progress(int(parts[1]))
+
+    def flush(self):
+        pass
+
+    def data(self):
+        return self._tail
 
 class VercelSandboxBackend(Backend):
     name = "vercel-sandbox"
@@ -335,6 +369,7 @@ class VercelSandboxBackend(Backend):
         inputs: List[str],
         time_limit: Optional[float] = None,
         memory_limit: Optional[int] = None,
+        on_progress=None,
     ) -> List[ExecutionResult]:
         """Run the program for many inputs with one round trip per chunk.
 
@@ -345,8 +380,17 @@ class VercelSandboxBackend(Backend):
         results: List[ExecutionResult] = []
         for start in range(0, len(inputs), BATCH_CHUNK):
             chunk = inputs[start:start + BATCH_CHUNK]
+            offset = start
+
+            def chunk_progress(done, _offset=offset):
+                if on_progress is not None:
+                    on_progress(_offset + done)
+
             results.extend(
-                self._run_batch_chunk(box, argv, chunk, time_limit, memory_limit)
+                self._run_batch_chunk(
+                    box, argv, chunk, time_limit, memory_limit,
+                    on_progress=chunk_progress if on_progress is not None else None,
+                )
             )
         return results
 
@@ -357,6 +401,7 @@ class VercelSandboxBackend(Backend):
         inputs: List[str],
         time_limit: Optional[float],
         memory_limit: Optional[int],
+        on_progress=None,
     ) -> List[ExecutionResult]:
         if self._box is None:
             return [
@@ -389,15 +434,18 @@ class VercelSandboxBackend(Backend):
                 }
             ),
         )
+        stdout_buf = io.BytesIO()
+        stderr_sink = _ProgressStream(on_progress)
         try:
-            proc = self._box.run_command(
+            self._box.run_command(
                 self._python,
                 [posixpath.join(ROOT, "batch_runner.py"), manifest_path],
                 # box.workdir may not exist yet (deferred Python source);
                 # batch_runner creates it from the manifest.
                 cwd=ROOT,
                 env={"PATH": COMPILE_PATH},
-                capture_output=True,
+                stdout=stdout_buf,
+                stderr=stderr_sink,
                 kill_after=wall_limit * len(inputs) + 30.0,
             )
         except Exception as exc:
@@ -409,7 +457,7 @@ class VercelSandboxBackend(Backend):
                 for _ in inputs
             ]
         return parse_runner_results(
-            proc.stdout or b"", proc.stderr or b"", expected=len(inputs)
+            stdout_buf.getvalue(), stderr_sink.data(), expected=len(inputs)
         )
 
     # -- cleanup -----------------------------------------------------------

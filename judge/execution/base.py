@@ -97,6 +97,7 @@ class Backend:
         inputs: List[str],
         time_limit: Optional[float] = None,
         memory_limit: Optional[int] = None,
+        on_progress=None,
     ) -> List[ExecutionResult]:
         """Run the same program once per input, in order.
 
@@ -104,7 +105,12 @@ class Backend:
         batching primitive (the Vercel Sandbox) override it to pay their
         per-command round trip once per subtask instead of once per case.
         """
-        return [self.run(box, argv, text, time_limit, memory_limit) for text in inputs]
+        results = []
+        for index, text in enumerate(inputs, 1):
+            results.append(self.run(box, argv, text, time_limit, memory_limit))
+            if on_progress is not None:
+                on_progress(index)
+        return results
 
     def cleanup(self, box: BoxHandle) -> None:
         """Release resources of a single box (called best-effort)."""

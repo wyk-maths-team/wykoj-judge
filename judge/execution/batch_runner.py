@@ -71,6 +71,10 @@ def main() -> int:
                 "message": "batch runner error: %s: %s" % (type(exc).__name__, exc),
             }
         results.append(payload)
+        # Per-case progress on stderr; the judge streams this while the batch
+        # is still running, one 'P <done> <total>' line per finished case.
+        sys.stderr.write("P %d %d\n" % (len(results), len(inputs)))
+        sys.stderr.flush()
     shutil.rmtree(tmpdir, ignore_errors=True)
 
     sys.stdout.write(json.dumps(results))

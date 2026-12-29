@@ -370,7 +370,15 @@ def _evaluate_batched(
                 raise JudgeDeadlineExceeded()
 
         wave_cases = [tc for sub in wave for tc in case_map[sub]]
-        outcome = _judge_batch(wave_cases, task_info, backend, submission_box, run_args)
+        done_before = len(results)
+
+        def _wave_progress(done_in_wave, _base=done_before):
+            _notify_progress(on_progress, _base + done_in_wave, total)
+
+        outcome = _judge_batch(
+            wave_cases, task_info, backend, submission_box, run_args,
+            on_progress=_wave_progress if on_progress is not None else None,
+        )
         if isinstance(outcome, Verdict):
             return outcome
         results.extend(outcome)
@@ -394,6 +402,7 @@ def _judge_batch(
     backend,
     submission_box,
     run_args: List[str],
+    on_progress=None,
 ):
     """Run every case of one subtask in one backend round trip."""
     batch_started = time.perf_counter()
@@ -409,6 +418,7 @@ def _judge_batch(
         inputs,
         task_info.time_limit,
         task_info.memory_limit,
+        on_progress=on_progress,
     )
     logger.info(
         "batch: subtask %s, %d test cases in %.2fs",
