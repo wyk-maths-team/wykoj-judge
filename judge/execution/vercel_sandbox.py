@@ -22,6 +22,7 @@ import logging
 import os
 import posixpath
 import shlex
+import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -457,9 +458,42 @@ class VercelSandboxBackend(Backend):
         fork/exec and the same rlimits); only the per-case API round trip is
         removed, which is what dominates on small O(1) solutions.
         """
+        chunks = list(self._chunk_inputs(inputs))
+        if not chunks:
+            return []
+        if self._box is None:
+            return [
+                ExecutionResult(status="XX", message="the sandbox is not running")
+                for _ in inputs
+            ]
+        if not self._python:
+            return [
+                ExecutionResult(status="XX", message="no Python interpreter in the sandbox")
+                for _ in inputs
+            ]
+
+        wall_limit = wall_limit_for(time_limit, self.settings)
+        pending = box.meta.pop("pending_files", None) or {}
+        paths = [
+            posixpath.join(box.workdir, f"batch-manifest-{i}.json")
+            for i in range(len(chunks))
+        ]
+        errors: List[BaseException] = []
+
+        def prepare(index: int) -> None:
+            try:
+                self._prepare_manifest(
+                    box, argv, chunks[index], paths[index],
+                    time_limit, memory_limit, wall_limit,
+                    pending if index == 0 else {},
+                )
+            except BaseException as exc:  # noqa: BLE001 - re-raised below
+                errors.append(exc)
+
+        prepare(0)
         results: List[ExecutionResult] = []
         offset = 0
-        for chunk in self._chunk_inputs(inputs):
+        for index, chunk in enumerate(chunks):
             current = offset
             offset += len(chunk)
 
@@ -467,12 +501,26 @@ class VercelSandboxBackend(Backend):
                 if on_progress is not None:
                     on_progress(_offset + done)
 
+            # The next manifest's JSON+gzip and upload run while this chunk's
+            # command executes in the sandbox (a different machine).
+            worker = None
+            if index + 1 < len(chunks):
+                worker = threading.Thread(
+                    target=prepare, args=(index + 1), name="batch-manifest", daemon=True
+                )
+                worker.start()
+
             results.extend(
-                self._run_batch_chunk(
-                    box, argv, chunk, time_limit, memory_limit,
+                self._execute_chunk(
+                    box, paths[index], chunk, wall_limit,
                     on_progress=chunk_progress if on_progress is not None else None,
                 )
             )
+
+            if worker is not None:
+                worker.join()
+                if errors:
+                    raise errors.pop(0)
         return results
 
     @staticmethod
@@ -493,33 +541,19 @@ class VercelSandboxBackend(Backend):
         if chunk:
             yield chunk
 
-    def _run_batch_chunk(
+    def _prepare_manifest(
         self,
         box: BoxHandle,
         argv: List[str],
         inputs: List[str],
+        path: str,
         time_limit: Optional[float],
         memory_limit: Optional[int],
-        on_progress=None,
-    ) -> List[ExecutionResult]:
-        if self._box is None:
-            return [
-                ExecutionResult(status="XX", message="the sandbox is not running")
-                for _ in inputs
-            ]
-        if not self._python:
-            return [
-                ExecutionResult(status="XX", message="no Python interpreter in the sandbox")
-                for _ in inputs
-            ]
-        wall_limit = wall_limit_for(time_limit, self.settings)
-        manifest_path = posixpath.join(box.workdir, "batch-manifest.json")
-        pending = box.meta.pop("pending_files", None) or {}
+        wall_limit: float,
+        pending: Dict[str, str],
+    ) -> None:
+        """Build and upload one chunk's manifest (JSON header + gzip body)."""
         prep_started = time.perf_counter()
-        # header JSON on one line, then the inputs as raw UTF-8 bytes.
-        # Keeping 30 MB of numeric test data out of a JSON string array
-        # avoids both escaping it here and json.loads-ing it in the sandbox
-        # (an 8-chunk C2655 run spent ~1 s per chunk on that).
         encoded = [text.encode("utf-8") for text in inputs]
         body = b"".join(encoded)
         header = json.dumps(
@@ -536,32 +570,34 @@ class VercelSandboxBackend(Backend):
             }
         ).encode("utf-8")
         payload = header + b"\n" + body
-        # gzip: numeric test data compresses several times over and the
-        # archive upload is byte-for-byte.
         blob = gzip.compress(payload, compresslevel=1)
+        prep_done = time.perf_counter()
+        self._box.fs.write_bytes(path, blob)
         logger.info(
-            "batch prepare: %d cases, json+gzip %.2fs",
-            len(inputs),
-            time.perf_counter() - prep_started,
-        )
-        manifest_started = time.perf_counter()
-        self._box.fs.write_bytes(manifest_path, blob)
-        logger.info(
-            "batch manifest: %d cases, %.1f MB -> %.1f MB compressed, upload %.2fs",
+            "batch manifest: %d cases, %.1f MB -> %.1f MB compressed, "
+            "prep %.2fs, upload %.2fs",
             len(inputs),
             len(payload) / 1048576,
             len(blob) / 1048576,
-            time.perf_counter() - manifest_started,
+            prep_done - prep_started,
+            time.perf_counter() - prep_done,
         )
+
+    def _execute_chunk(
+        self,
+        box: BoxHandle,
+        path: str,
+        inputs: List[str],
+        wall_limit: float,
+        on_progress=None,
+    ) -> List[ExecutionResult]:
         stdout_buf = io.BytesIO()
         stderr_sink = _ProgressStream(on_progress)
         command_started = time.perf_counter()
         try:
             self._box.run_command(
                 self._python,
-                [posixpath.join(ROOT, "batch_runner.py"), manifest_path],
-                # box.workdir may not exist yet (deferred Python source);
-                # batch_runner creates it from the manifest.
+                [posixpath.join(ROOT, "batch_runner.py"), path],
                 cwd=ROOT,
                 env={"PATH": COMPILE_PATH},
                 stdout=stdout_buf,
