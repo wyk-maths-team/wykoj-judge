@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import posixpath
 import time
 from pathlib import Path
@@ -62,10 +63,15 @@ class VercelSandboxBackend(Backend):
             raise CompilerUnavailableError(
                 f"the vercel-sandbox SDK is not installed: {exc}"
             )
+        try:
+            from vercel.sandbox import SandboxResources
+        except Exception:  # pragma: no cover - older SDK
+            SandboxResources = None  # type: ignore[assignment]
         self.settings = settings
         self._sandbox_sync = sandbox_sync
         self._NetworkPolicy = NetworkPolicy
         self._SnapshotSource = SnapshotSource
+        self._SandboxResources = SandboxResources
         self._ctx = None
         self._box = None
         self._boxes: List[BoxHandle] = []
@@ -79,6 +85,14 @@ class VercelSandboxBackend(Backend):
     def _start(self) -> None:
         started = time.perf_counter()
         kwargs = {"network_policy": self._NetworkPolicy.deny_all()}
+        # The default sandbox has 2 vCPUs; double it when the SDK allows so
+        # compilation and running have more headroom (override with the env).
+        try:
+            vcpus = int(os.environ.get("VERCEL_SANDBOX_VCPUS", "4"))
+        except ValueError:
+            vcpus = 4
+        if self._SandboxResources is not None and vcpus > 0:
+            kwargs["resources"] = self._SandboxResources(vcpus=vcpus)
         if self.settings.vercel_sandbox_snapshot_id:
             kwargs["source"] = self._SnapshotSource(
                 snapshot_id=self.settings.vercel_sandbox_snapshot_id

@@ -289,61 +289,102 @@ def _evaluate_batched(
     reverse_dependencies: dict,
     on_progress=None,
 ):
-    """Judge a plain batch task one subtask per backend round trip.
+    """Judge a plain batch task in dependency waves.
 
-    Same verdicts and the same subtask-skip rule as the per-case loop; the
-    only difference is that a subtask's inputs go to the backend together
-    (the Vercel Sandbox backend runs them in one sandbox command).
+    Every remaining subtask whose prerequisites have all passed is judged
+    together in one backend round trip (a wave).  A subtask that fails blocks
+    its dependents, which are reported as skipped.  With no dependencies the
+    whole task is a single wave.
     """
-    results: List[TestCaseResult] = []
-    skipped_subtasks = set()
     groups = list(TestCaseManager.iter_subtask_cases(task_info, store))
     total = sum(len(group) for _, group in groups)
     _notify_progress(on_progress, 0, total)
-    if not reverse_dependencies:
-        # Nothing can be skipped, so the whole task goes in one batch.
-        cases = [test_case for _, group in groups for test_case in group]
-        if not cases:
-            return []
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            required = _required_case_budget(task_info, False, settings)
-            if remaining < required:
-                raise JudgeDeadlineExceeded()
-        outcome = _judge_batch(
-            cases, task_info, backend, submission_box, run_args
-        )
-        if not isinstance(outcome, Verdict):
-            _notify_progress(on_progress, len(cases), total)
-        return outcome
-    for subtask, cases in groups:
-        if subtask in skipped_subtasks:
-            for tc in cases:
-                results.append(
-                    TestCaseResult(
-                        subtask=tc.subtask,
-                        test_case=tc.test_case,
-                        verdict=Verdict.SK,
-                        score=0.0,
-                        time_used=0.0,
-                        memory_used=0.0,
-                    )
-                )
+    if not groups:
+        return []
+
+    order = [subtask for subtask, _ in groups]
+    case_map = {subtask: cases for subtask, cases in groups}
+
+    # Prerequisites of each subtask, restricted to subtasks that exist.
+    prereqs = {}
+    for subtask, required in (task_info.dependencies or {}).items():
+        try:
+            sub = int(subtask)
+        except (TypeError, ValueError):
             continue
+        if sub in case_map:
+            prereqs[sub] = {
+                int(p) for p in required
+                if str(p).isdigit() and int(p) in case_map
+            }
+
+    results: List[TestCaseResult] = []
+    passed = set()
+    failed = set()
+    skipped = set()
+    remaining = set(order)
+
+    def _skip(subtask):
+        for tc in case_map[subtask]:
+            results.append(
+                TestCaseResult(
+                    subtask=tc.subtask,
+                    test_case=tc.test_case,
+                    verdict=Verdict.SK,
+                    score=0.0,
+                    time_used=0.0,
+                    memory_used=0.0,
+                )
+            )
+        skipped.add(subtask)
+
+    while remaining:
+        # Subtasks blocked by a failed/skipped prerequisite are skipped.
+        for sub in [s for s in order if s in remaining]:
+            if any(p in failed or p in skipped for p in prereqs.get(sub, ())):
+                _skip(sub)
+                remaining.discard(sub)
+        if not remaining:
+            break
+
+        # A wave = every remaining subtask whose prerequisites have all passed.
+        wave = [
+            sub for sub in order
+            if sub in remaining and all(p in passed for p in prereqs.get(sub, ()))
+        ]
+        if not wave:
+            # Dependency cycle (invalid config): treat the rest as skipped.
+            logger.error(
+                "dependency cycle detected among subtasks %s", sorted(remaining)
+            )
+            for sub in list(order):
+                if sub in remaining:
+                    _skip(sub)
+                    remaining.discard(sub)
+            break
+
         if deadline is not None:
-            remaining = deadline - time.monotonic()
+            left = deadline - time.monotonic()
             required = _required_case_budget(task_info, False, settings)
-            if remaining < required:
+            if left < required:
                 raise JudgeDeadlineExceeded()
-        outcome = _judge_batch(cases, task_info, backend, submission_box, run_args)
+
+        wave_cases = [tc for sub in wave for tc in case_map[sub]]
+        outcome = _judge_batch(wave_cases, task_info, backend, submission_box, run_args)
         if isinstance(outcome, Verdict):
             return outcome
         results.extend(outcome)
         _notify_progress(on_progress, len(results), total)
-        if subtask in reverse_dependencies and any(
-            r.verdict != Verdict.AC and r.verdict != Verdict.PS for r in outcome
-        ):
-            skipped_subtasks.update(reverse_dependencies.pop(subtask))
+
+        for sub in wave:
+            sub_results = [r for r in outcome if r.subtask == sub]
+            if all(r.verdict in (Verdict.AC, Verdict.PS) for r in sub_results):
+                passed.add(sub)
+            else:
+                failed.add(sub)
+            remaining.discard(sub)
+
+    results.sort(key=lambda r: (r.subtask, r.test_case))
     return results
 
 
