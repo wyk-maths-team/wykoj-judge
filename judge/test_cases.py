@@ -36,8 +36,8 @@ MAX_FILE_BYTES = 256 * 1024 * 1024  # sanity cap for one test-case file
 
 # In-memory copies.  Test-case files are tiny (a few hundred bytes each), so a
 # modest cap keeps a warm process serving every repeat read without disk I/O.
-MAX_CACHED_FILE_BYTES = 4 * 1024 * 1024
-MAX_CACHED_TOTAL_BYTES = 256 * 1024 * 1024
+MAX_CACHED_FILE_BYTES = 2 * 1024 * 1024
+MAX_CACHED_TOTAL_BYTES = 128 * 1024 * 1024
 
 _generation = 0
 _generation_lock = threading.Lock()
@@ -139,10 +139,11 @@ class TestCaseStore:
         return session
 
     def _ensure_private(self, path: str) -> None:
-        if path in self._prepared_dirs:
-            return
+        with self._lock:
+            if path in self._prepared_dirs:
+                return
+            self._prepared_dirs.add(path)
         _ensure_private_dir(path)
-        self._prepared_dirs.add(path)
 
     def _repo(self) -> Optional[Tuple[str, str]]:
         if not self.settings.test_cases_github:
