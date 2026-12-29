@@ -477,7 +477,7 @@ class TestCaseStore:
         # Downloads stream to disk, so concurrency is not limited by file size;
         # large sets still use a few fewer connections to stay polite.
         if total > 160 * 1024 * 1024:
-            workers = min(workers, 24)
+            workers = min(workers, 48)
         elif total > 64 * 1024 * 1024:
             workers = min(workers, 32)
         if total > max_bytes:

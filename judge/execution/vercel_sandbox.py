@@ -56,7 +56,7 @@ _TOOLCHAIN_CACHE: Dict[str, Dict[str, str]] = {}
 BATCH_CHUNK = 64
 # Payload bytes per batch command.  Big test inputs are a single case of many
 # megabytes, so chunking by count alone can build one ~200 MB manifest.
-BATCH_CHUNK_BYTES = 32 * 1024 * 1024
+BATCH_CHUNK_BYTES = 64 * 1024 * 1024
 
 
 class _ProgressStream:
