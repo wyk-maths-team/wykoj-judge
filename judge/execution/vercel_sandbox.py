@@ -249,6 +249,17 @@ class VercelSandboxBackend(Backend):
             probe_done - setup_done,
         )
 
+    @staticmethod
+    def _epoch_seconds(value) -> Optional[float]:
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            number = float(value)
+            return number / 1000.0 if number > 1e11 else number
+        if hasattr(value, "timestamp"):
+            return float(value.timestamp())
+        return None
+
     @classmethod
     def acquire(cls, settings: Settings) -> "VercelSandboxBackend":
         """Return an idle sandbox of this instance, or create a new one."""
