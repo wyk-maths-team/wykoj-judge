@@ -4,6 +4,7 @@ import queue
 import traceback
 
 from .common import pending_shutdown
+from .execution.hardening import lock_down_process
 from .judge import judge
 
 logger = logging.getLogger(__name__)
@@ -19,6 +20,9 @@ class JudgeManager:
 
     @staticmethod
     def judge_worker(process_id: int, judge_queue: multiprocessing.JoinableQueue) -> None:
+        # Workers that were spawned (not forked) never ran create_app(); make
+        # sure their own environment is not readable from a submission either.
+        lock_down_process()
         while not pending_shutdown.is_set() or not judge_queue.empty():
             try:
                 judge_request = judge_queue.get(timeout=1)

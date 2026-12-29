@@ -5,3 +5,8 @@ __pycache__
 *.log
 run
 tests
+# Never ship local secret files in the deployment source archive.  The Vercel
+# CLI reads .vercelignore only (not .gitignore), so list them explicitly.
+.env
+.env.*
+config.json

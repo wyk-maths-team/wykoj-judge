@@ -99,14 +99,27 @@ read-only, so the judge fetches test cases at runtime:
 | `vercel-sandbox` | Vercel (needs SDK credentials, automatic in the Vercel Python runtime) | separate microVM per submission | whatever the configured image/snapshot ships |
 
 `auto` picks `isolate` when it is usable, `vercel-sandbox` on Vercel when
-`VERCEL_SANDBOX_IMAGE` or `VERCEL_SANDBOX_SNAPSHOT_ID` is set, otherwise
-`direct`.
+`VERCEL_SANDBOX_IMAGE` or `VERCEL_SANDBOX_SNAPSHOT_ID` is set. Otherwise it
+would fall back to `direct`, which a deployed (Vercel) instance now refuses
+(judging reports `se`) unless the operator explicitly sets
+`JUDGE_ALLOW_UNSAFE_DIRECT=1` — see the security note below.
 
 **Security note.** The `direct` backend runs submissions as ordinary child
 processes of the judge. CPU/memory/output limits are enforced and the child
 gets a minimal environment, but it shares the filesystem and network namespace
-with the judge. It is suitable for trusted users / demos; for a public online
-judge prefer `isolate` (self-hosted) or `vercel-sandbox`.
+with the judge. On a deployed instance it is refused, because a submission
+could otherwise read the judge's own environment (`/proc/<judge>/environ`, i.e.
+`SECRET_KEY`, `GITHUB_TOKEN`) and the cached expected outputs. Set
+`JUDGE_ALLOW_UNSAFE_DIRECT=1` only to keep `direct` deliberately (trusted
+users / demos).
+
+Two best-effort mitigations protect hosts that do run `direct`: the API
+process is marked non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`) so a same-uid
+child cannot open `/proc/<judge>/environ`, and when the judge runs as root
+both compilation and execution drop privileges to `nobody`
+(`WYKOJ_JUDGE_SANDBOX_USER` overrides the account), with the test-case cache
+kept at mode 0700. Neither is a sandbox: for a public online judge use
+`isolate` (self-hosted) or `vercel-sandbox`.
 
 #### Making compiled languages work on Vercel
 

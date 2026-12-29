@@ -11,6 +11,7 @@ from fastapi import FastAPI, Header
 
 from . import __version__
 from .execution import detect_backend
+from .execution.hardening import lock_down_process
 from .judge import handle_submission
 from .judge_manager import JudgeManager
 from .models import JudgeRequest
@@ -35,6 +36,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         settings = get_settings()
     set_settings(settings)
     configure_logging()
+    # A submission runs as a child of this process on the direct backend; a
+    # non-dumpable process keeps /proc/<judge>/environ (SECRET_KEY, GITHUB_TOKEN)
+    # out of reach for same-uid children.  No-op on non-POSIX platforms.
+    lock_down_process()
 
     app = FastAPI(title="WYKOJ Judge", version=__version__)
     app.state.settings = settings

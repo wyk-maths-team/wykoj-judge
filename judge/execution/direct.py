@@ -33,6 +33,12 @@ from .base import (
     ExecutionResult,
 )
 from .common import parse_runner_result, wall_limit_for
+from .hardening import (
+    grant_sandbox_user,
+    grant_sandbox_user_tree,
+    relax_traverse,
+    sandbox_user,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +81,12 @@ class DirectBackend(Backend):
         self.settings = settings
         base = os.path.abspath(settings.work_directory())
         os.makedirs(base, exist_ok=True)
+        # Traverse-only for other users: the sandbox user must be able to reach
+        # its box, but must not be able to list the work directory (which holds
+        # the test-case cache) or the sibling job directories.
+        relax_traverse(base, 0o711)
         self.root = tempfile.mkdtemp(prefix="job-", dir=base)
+        relax_traverse(self.root, 0o711)
         self._counter = 0
         self._boxes: List[BoxHandle] = []
 
@@ -87,6 +98,10 @@ class DirectBackend(Backend):
             workdir=os.path.join(self.root, f"box{self._counter}"),
         )
         os.makedirs(box.workdir, exist_ok=True)
+        # The submission runs as the sandbox user (root judge only), so the box
+        # itself has to belong to it; everything the judge writes into it stays
+        # readable.
+        grant_sandbox_user(box.workdir)
         self._counter += 1
         self._boxes.append(box)
         return box
@@ -140,8 +155,20 @@ class DirectBackend(Backend):
         # only wastes the (small) /tmp space.
         shared_cache = os.path.join(self.settings.work_directory(), "zig-cache")
         os.makedirs(shared_cache, exist_ok=True)
+        grant_sandbox_user_tree(shared_cache)
         env = _compile_env(box.workdir, shared_cache, shared_cache)
         compile_started = time.perf_counter()
+        # Compile as the sandbox user too.  The C/C++ preprocessor can read any
+        # file the compiler's uid can read (``#include "/proc/<judge>/environ"``,
+        # ``#include "/tmp/.../1.1.out"``) and bake it into the binary, so
+        # compiling as the judge's own user would hand the submission exactly
+        # the secrets the runtime drop is meant to hide.
+        ids = sandbox_user()
+        compile_identity = (
+            {"user": ids[0], "group": ids[1], "extra_groups": []}
+            if ids is not None
+            else {}
+        )
         try:
             proc = subprocess.run(
                 argv,
@@ -154,6 +181,7 @@ class DirectBackend(Backend):
                 encoding="utf-8",
                 errors="replace",
                 timeout=self.settings.compile_timeout,
+                **compile_identity,
             )
         except subprocess.TimeoutExpired:
             raise CompilationError("compilation timed out")
@@ -190,6 +218,8 @@ class DirectBackend(Backend):
         memory_limit: Optional[int] = None,
     ) -> ExecutionResult:
         wall_limit = wall_limit_for(time_limit, self.settings)
+        ids = sandbox_user()
+        drop = os.name == "posix" and ids is not None
         spec = json.dumps(
             {
                 "argv": list(argv),
@@ -198,6 +228,12 @@ class DirectBackend(Backend):
                 "memory_limit_mb": memory_limit,
                 "wall_limit": wall_limit,
                 "max_output": self.settings.max_output_bytes,
+                # When the judge is root the runner drops to the sandbox user
+                # before exec: a different uid can no longer read the judge's
+                # /proc/<pid>/environ or the root-owned test-case cache.
+                "drop_privileges": drop,
+                "sandbox_uid": ids[0] if drop else None,
+                "sandbox_gid": ids[1] if drop else None,
             }
         )
         env = {

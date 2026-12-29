@@ -527,15 +527,31 @@ def test_backend_selection():
 
 def test_vercel_environment_defaults():
     from judge.execution import detect_backend
+    from judge.execution.base import CompilerUnavailableError
 
     os.environ["VERCEL"] = "1"
     try:
         s = Settings(secret_key="k", mode="auto", backend="auto")
         check("Vercel defaults to inline mode", s.effective_mode() == "inline")
+        try:
+            got = detect_backend(s)
+            refused = False
+        except CompilerUnavailableError:
+            got = None
+            refused = True
         check(
-            "Vercel auto backend is direct without a sandbox image",
-            detect_backend(s) == "direct",
+            "Vercel refuses the unsandboxed direct fallback",
+            refused,
+            got,
         )
+        os.environ["JUDGE_ALLOW_UNSAFE_DIRECT"] = "1"
+        try:
+            check(
+                "Vercel selects direct only on explicit opt-in",
+                detect_backend(s) == "direct",
+            )
+        finally:
+            os.environ.pop("JUDGE_ALLOW_UNSAFE_DIRECT", None)
         s.vercel_sandbox_snapshot_id = "snap_x"
         import shutil
 

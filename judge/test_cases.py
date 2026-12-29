@@ -55,6 +55,25 @@ def valid_task_id(task_id: str) -> bool:
     return True
 
 
+def _ensure_private_dir(path: str) -> None:
+    """Create the cache directory and keep it out of reach of other users.
+
+    The cache holds expected outputs (the answer key).  A submission on the
+    ``direct`` backend runs as the sandbox user when the judge is root, so a
+    private directory is what stops it from reading the answers.  ``path`` has
+    the shape ``<work>/test_cases_cache/<owner>__<repo>/<task_id>``.
+    """
+    os.makedirs(path, exist_ok=True)
+    if os.name != "posix":
+        return
+    parent = os.path.dirname
+    for candidate in (path, parent(path), parent(parent(path))):
+        try:
+            os.chmod(candidate, 0o700)
+        except OSError:
+            pass
+
+
 def _parse_github_repo(url: str) -> Tuple[str, str]:
     u = (url or "").strip().rstrip("/")
     if not u:
@@ -129,7 +148,7 @@ class TestCaseStore:
 
     @staticmethod
     def _write_meta(path: str, meta: dict) -> None:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _ensure_private_dir(os.path.dirname(path))
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(meta, f)
@@ -299,7 +318,7 @@ class TestCaseStore:
                     f"GitHub returned HTTP {response.status_code} for {task_id}/{name}"
                 )
             data = response.content
-            os.makedirs(task_cache, exist_ok=True)
+            _ensure_private_dir(task_cache)
             tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
             with open(tmp, "wb") as f:
                 f.write(data)

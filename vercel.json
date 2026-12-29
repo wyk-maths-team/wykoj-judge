@@ -4,7 +4,7 @@
   "functions": {
     "app.py": {
       "maxDuration": 300,
-      "excludeFiles": "{.git/**,.venv/**,tests/**,**/__pycache__/**,**/*.pyc,run/**,*.log,Dockerfile}"
+      "excludeFiles": "{.git/**,.venv/**,tests/**,**/__pycache__/**,**/*.pyc,run/**,*.log,Dockerfile,.env,.env.*,config.json}"
     }
   }
 }

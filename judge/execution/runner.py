@@ -77,6 +77,30 @@ def _minimal_env(cwd):
     }
 
 
+def _drop_privileges(spec):
+    """Become the unprivileged sandbox user before running untrusted code.
+
+    Only the ``direct`` backend asks for this (``drop_privileges`` in the
+    spec, set when the judge runs as root).  Running under a different uid is
+    what makes /proc/<judge>/environ (SECRET_KEY, GITHUB_TOKEN) and the
+    root-owned expected-output cache unreadable from the submission.
+    """
+    if not spec.get("drop_privileges"):
+        return
+    uid = spec.get("sandbox_uid")
+    gid = spec.get("sandbox_gid")
+    if uid is None or gid is None:
+        return
+    try:
+        os.setgroups([])
+        os.setgid(int(gid))
+        os.setuid(int(uid))
+    except OSError as exc:
+        raise RuntimeError("could not drop privileges to uid %s: %s" % (uid, exc))
+    if os.getuid() == 0 or os.geteuid() == 0:
+        raise RuntimeError("privilege drop did not take effect")
+
+
 def _run_posix(spec, cwd, out_path, err_path, max_output):
     import resource
 
@@ -113,6 +137,20 @@ def _run_posix(spec, cwd, out_path, err_path, max_output):
             if time_limit:
                 soft = max(1, int(math.ceil(float(time_limit))))
                 resource.setrlimit(resource.RLIMIT_CPU, (soft, soft + 1))
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (512, 512))
+            except (ValueError, OSError):
+                pass
+            if spec.get("drop_privileges"):
+                # The sandbox user is shared by every submission on the host,
+                # so a fork bomb would still hurt: cap its process count.
+                nproc = getattr(resource, "RLIMIT_NPROC", None)
+                if nproc is not None:
+                    try:
+                        resource.setrlimit(nproc, (256, 256))
+                    except (ValueError, OSError):
+                        pass
+            _drop_privileges(spec)
 
             os.execve(argv[0], argv, _minimal_env(cwd))
         except BaseException as exc:  # pragma: no cover - exercised on Linux only
