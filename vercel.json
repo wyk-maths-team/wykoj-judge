@@ -1,7 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "regions": ["sin1"],
-  "buildCommand": "python scripts/prewarm_zig.py",
   "functions": {
     "app.py": {
       "maxDuration": 300,
