@@ -583,6 +583,9 @@ def test_sandbox_backend_flow(tmp: Path, cases: Path):
         def write_text(self, path, text):
             state["files"][path] = text
 
+        def write_bytes(self, path, data):
+            state["files"][path] = data
+
         def batch(self, **kwargs):
             outer = self
 

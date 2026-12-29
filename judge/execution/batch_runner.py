@@ -12,6 +12,7 @@ JSON array, in input order.  Exactly the same per-case limits apply (CPU,
 address space, output size, wall clock).
 """
 
+import gzip
 import json
 import os
 import shutil
@@ -23,8 +24,12 @@ def main() -> int:
     if len(sys.argv) < 2:
         sys.stderr.write("usage: batch_runner.py <manifest.json>\n")
         return 2
-    with open(sys.argv[1], encoding="utf-8") as f:
-        manifest = json.load(f)
+    with open(sys.argv[1], "rb") as f:
+        raw = f.read()
+    if raw[:2] == b"\x1f\x8b":
+        # The judge gzips the manifest: test inputs can be hundreds of MB.
+        raw = gzip.decompress(raw)
+    manifest = json.loads(raw)
     inputs = manifest.pop("inputs", [])
     files = manifest.pop("files", {}) or {}
     max_output = int(manifest.get("max_output") or 32 * 1024 * 1024)

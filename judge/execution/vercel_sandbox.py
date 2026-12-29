@@ -14,6 +14,7 @@ Compiled languages need an image/snapshot that contains the compilers; set
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -53,6 +54,9 @@ _TOOLCHAIN_CACHE: Dict[str, Dict[str, str]] = {}
 # Test cases run per sandbox command.  Bounded so one long subtask cannot
 # exceed the function wall-clock limit in a single unkillable round trip.
 BATCH_CHUNK = 64
+# Payload bytes per batch command.  Big test inputs are a single case of many
+# megabytes, so chunking by count alone can build one ~200 MB manifest.
+BATCH_CHUNK_BYTES = 32 * 1024 * 1024
 
 
 class _ProgressStream:
@@ -454,11 +458,12 @@ class VercelSandboxBackend(Backend):
         removed, which is what dominates on small O(1) solutions.
         """
         results: List[ExecutionResult] = []
-        for start in range(0, len(inputs), BATCH_CHUNK):
-            chunk = inputs[start:start + BATCH_CHUNK]
-            offset = start
+        offset = 0
+        for chunk in self._chunk_inputs(inputs):
+            current = offset
+            offset += len(chunk)
 
-            def chunk_progress(done, _offset=offset):
+            def chunk_progress(done, _offset=current):
                 if on_progress is not None:
                     on_progress(_offset + done)
 
@@ -469,6 +474,24 @@ class VercelSandboxBackend(Backend):
                 )
             )
         return results
+
+    @staticmethod
+    def _chunk_inputs(inputs: List[str]):
+        """Split inputs by case count and by payload bytes."""
+        chunk: List[str] = []
+        size = 0
+        for text in inputs:
+            n = len(text)
+            if chunk and (
+                len(chunk) >= BATCH_CHUNK or size + n > BATCH_CHUNK_BYTES
+            ):
+                yield chunk
+                chunk = []
+                size = 0
+            chunk.append(text)
+            size += n
+        if chunk:
+            yield chunk
 
     def _run_batch_chunk(
         self,
@@ -492,23 +515,32 @@ class VercelSandboxBackend(Backend):
         wall_limit = wall_limit_for(time_limit, self.settings)
         manifest_path = posixpath.join(box.workdir, "batch-manifest.json")
         pending = box.meta.pop("pending_files", None) or {}
-        self._box.fs.write_text(
-            manifest_path,
-            json.dumps(
-                {
-                    "argv": list(argv),
-                    "cwd": box.workdir,
-                    "time_limit": time_limit,
-                    "memory_limit_mb": memory_limit,
-                    "wall_limit": wall_limit,
-                    "max_output": self.settings.max_output_bytes,
-                    # The inputs travel inside the manifest: one upload for
-                    # the whole chunk instead of one round trip per case.
-                    "inputs": list(inputs),
-                    # Deferred Python source, written by batch_runner.
-                    "files": pending,
-                }
-            ),
+        payload = json.dumps(
+            {
+                "argv": list(argv),
+                "cwd": box.workdir,
+                "time_limit": time_limit,
+                "memory_limit_mb": memory_limit,
+                "wall_limit": wall_limit,
+                "max_output": self.settings.max_output_bytes,
+                # The inputs travel inside the manifest: one upload for
+                # the whole chunk instead of one round trip per case.
+                "inputs": list(inputs),
+                # Deferred Python source, written by batch_runner.
+                "files": pending,
+            }
+        ).encode("utf-8")
+        # gzip: numeric test data compresses several times over and the
+        # archive upload is byte-for-byte.
+        blob = gzip.compress(payload, compresslevel=1)
+        manifest_started = time.perf_counter()
+        self._box.fs.write_bytes(manifest_path, blob)
+        logger.info(
+            "batch manifest: %d cases, %.1f MB -> %.1f MB compressed, upload %.2fs",
+            len(inputs),
+            len(payload) / 1048576,
+            len(blob) / 1048576,
+            time.perf_counter() - manifest_started,
         )
         stdout_buf = io.BytesIO()
         stderr_sink = _ProgressStream(on_progress)
