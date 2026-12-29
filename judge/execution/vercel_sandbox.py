@@ -57,10 +57,8 @@ _TOOLCHAIN_CACHE: Dict[str, Dict[str, str]] = {}
 _IDLE_POOL: List["VercelSandboxBackend"] = []
 _IDLE_LOCK = threading.Lock()
 _IDLE_MAX = 1
-# Test cases run per sandbox command.  Bounded so one long subtask cannot
-# exceed the function wall-clock limit in a single unkillable round trip.
-BATCH_CHUNK = 64
-# Payload bytes per batch command.  Big test inputs are a single case of many
+# Payload bytes per batch command (the case count is derived from the time
+# limit in _chunk_inputs).  Big test inputs are a single case of many
 # megabytes, so chunking by count alone can build one ~200 MB manifest.
 BATCH_CHUNK_BYTES = 64 * 1024 * 1024
 
@@ -268,6 +266,7 @@ class VercelSandboxBackend(Backend):
         """Reuse check: the sandbox must still answer, and gets a new lease."""
         if self._box is None:
             return False
+        started = time.perf_counter()
         try:
             self._box.run_command(
                 "sh", ["-c", "true"], capture_output=True, kill_after=10
@@ -282,6 +281,7 @@ class VercelSandboxBackend(Backend):
             self._box.extend_execution_time_limit(float(timeout))
         except Exception:  # pragma: no cover - best effort
             logger.warning("could not extend the sandbox time limit")
+        logger.info("sandbox reopen took %.2fs", time.perf_counter() - started)
         return True
 
     def _clean_workdirs(self) -> None:
@@ -523,7 +523,7 @@ class VercelSandboxBackend(Backend):
         fork/exec and the same rlimits); only the per-case API round trip is
         removed, which is what dominates on small O(1) solutions.
         """
-        chunks = list(self._chunk_inputs(inputs))
+        chunks = list(self._chunk_inputs(inputs, wall_limit))
         if not chunks:
             return []
         if self._box is None:
@@ -589,14 +589,21 @@ class VercelSandboxBackend(Backend):
         return results
 
     @staticmethod
-    def _chunk_inputs(inputs: List[str]):
-        """Split inputs by case count and by payload bytes."""
+    def _chunk_inputs(inputs: List[str], wall_limit: float = 0.0):
+        """Split inputs by payload bytes and by wall time per command.
+
+        A chunk's kill_after is wall_limit per case, so the case count is
+        capped by a ~210 s worst-case budget instead of a flat 64 (which
+        split a 65-case wave into 64 + 1 commands).
+        """
+        per_case = max(1.0, float(wall_limit or 0.0))
+        count_cap = min(256, max(8, int(210.0 / per_case)))
         chunk: List[str] = []
         size = 0
         for text in inputs:
             n = len(text)
             if chunk and (
-                len(chunk) >= BATCH_CHUNK or size + n > BATCH_CHUNK_BYTES
+                len(chunk) >= count_cap or size + n > BATCH_CHUNK_BYTES
             ):
                 yield chunk
                 chunk = []
