@@ -9,7 +9,7 @@ from typing import List, Optional, Union
 from .engine import evaluate
 from .execution import make_backend
 from .models import JudgeRequest, TestCaseResult
-from .reporting import report_outcome, summarize
+from .reporting import make_session, report_outcome, report_progress, summarize
 from .settings import Settings, get_settings
 from .test_cases import TestCaseStore
 from .verdict import Verdict
@@ -42,6 +42,23 @@ def run_submission(
     if deadline is None:
         deadline = time.monotonic() + settings.max_job_seconds
     outcome: Union[Verdict, List[TestCaseResult]] = Verdict.SE
+    progress_state = {"session": None, "last_sent": 0.0, "last_done": -1}
+
+    def on_progress(done: int, total) -> None:
+        now = time.monotonic()
+        final = total is not None and done >= total
+        if done == progress_state["last_done"] and done != 0:
+            return
+        if not final and done != 0 and now - progress_state["last_sent"] < 0.5:
+            return
+        progress_state["last_done"] = done
+        progress_state["last_sent"] = now
+        if progress_state["session"] is None:
+            progress_state["session"] = make_session(settings.secret_key)
+        report_progress(
+            judge_request, done, total, settings, session=progress_state["session"]
+        )
+
     try:
         backend = make_backend(settings, slot=slot)
         with backend:
@@ -51,6 +68,7 @@ def run_submission(
                 settings,
                 deadline=deadline,
                 store=store or _default_store(settings),
+                on_progress=on_progress,
             )
     except Exception:
         logger.exception(
@@ -58,6 +76,9 @@ def run_submission(
             judge_request.submission.id,
         )
         outcome = Verdict.SE
+    finally:
+        if progress_state["session"] is not None:
+            progress_state["session"].close()
     return outcome
 
 

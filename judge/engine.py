@@ -64,9 +64,10 @@ def evaluate(
     settings: Settings,
     deadline: Optional[float] = None,
     store: Optional[TestCaseStore] = None,
+    on_progress=None,
 ) -> Union[Verdict, List[TestCaseResult]]:
     try:
-        return _evaluate(judge_request, backend, settings, deadline, store)
+        return _evaluate(judge_request, backend, settings, deadline, store, on_progress)
     except JudgeDeadlineExceeded:
         logger.error("judging exceeded the time budget; reporting System Error")
         return Verdict.SE
@@ -84,6 +85,7 @@ def _evaluate(
     settings: Settings,
     deadline: Optional[float],
     store: Optional[TestCaseStore],
+    on_progress=None,
 ) -> Union[Verdict, List[TestCaseResult]]:
     start_time = time.perf_counter()
     task_info = judge_request.task_info
@@ -196,6 +198,7 @@ def _evaluate(
         outcome = _evaluate_batched(
             task_info, backend, submission_box, run_args, settings,
             deadline, store, reverse_dependencies,
+            on_progress=on_progress,
         )
         if isinstance(outcome, Verdict):
             return outcome
@@ -243,6 +246,7 @@ def _evaluate(
                     test_case_result = outcome
 
                 test_case_results.append(test_case_result)
+                _notify_progress(on_progress, len(test_case_results), None)
                 send_value = None
                 if (
                     test_case_result.verdict != Verdict.AC
@@ -264,6 +268,16 @@ def _evaluate(
     return test_case_results
 
 
+def _notify_progress(on_progress, done: int, total: Optional[int]) -> None:
+    """Best-effort progress callback (never breaks judging)."""
+    if on_progress is None:
+        return
+    try:
+        on_progress(done, total)
+    except Exception:  # pragma: no cover - progress is best effort
+        logger.exception("progress callback failed")
+
+
 def _evaluate_batched(
     task_info,
     backend,
@@ -273,6 +287,7 @@ def _evaluate_batched(
     deadline: Optional[float],
     store,
     reverse_dependencies: dict,
+    on_progress=None,
 ):
     """Judge a plain batch task one subtask per backend round trip.
 
@@ -283,6 +298,8 @@ def _evaluate_batched(
     results: List[TestCaseResult] = []
     skipped_subtasks = set()
     groups = list(TestCaseManager.iter_subtask_cases(task_info, store))
+    total = sum(len(group) for _, group in groups)
+    _notify_progress(on_progress, 0, total)
     if not reverse_dependencies:
         # Nothing can be skipped, so the whole task goes in one batch.
         cases = [test_case for _, group in groups for test_case in group]
@@ -296,6 +313,8 @@ def _evaluate_batched(
         outcome = _judge_batch(
             cases, task_info, backend, submission_box, run_args
         )
+        if not isinstance(outcome, Verdict):
+            _notify_progress(on_progress, len(cases), total)
         return outcome
     for subtask, cases in groups:
         if subtask in skipped_subtasks:
@@ -320,6 +339,7 @@ def _evaluate_batched(
         if isinstance(outcome, Verdict):
             return outcome
         results.extend(outcome)
+        _notify_progress(on_progress, len(results), total)
         if subtask in reverse_dependencies and any(
             r.verdict != Verdict.AC and r.verdict != Verdict.PS for r in outcome
         ):

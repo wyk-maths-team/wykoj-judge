@@ -96,3 +96,31 @@ def report_outcome(
     finally:
         if own_session:
             session.close()
+
+
+def report_progress(
+    judge_request: JudgeRequest,
+    done: int,
+    total,
+    settings: Settings,
+    session: Optional[requests.Session] = None,
+) -> bool:
+    """Best-effort judging progress callback to the frontend."""
+    submission_id = judge_request.submission.id
+    url = f"{settings.frontend_base_url()}/submission/{submission_id}/progress"
+    own_session = session is None
+    if own_session:
+        session = make_session(settings.secret_key)
+    try:
+        session.post(
+            url,
+            json={"done": int(done), "total": total, "stage": "judging"},
+            timeout=(3, 5),
+        )
+        return True
+    except Exception as exc:
+        logger.debug("reporting progress for %s failed: %s", submission_id, exc)
+        return False
+    finally:
+        if own_session:
+            session.close()

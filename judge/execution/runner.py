@@ -101,6 +101,26 @@ def _drop_privileges(spec):
         raise RuntimeError("privilege drop did not take effect")
 
 
+def _read_file_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def _vmhwm_kb(pid):
+    """Peak RSS of a process (kB) from /proc/<pid>/status, 0 if unavailable."""
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
 def _run_posix(spec, cwd, out_path, err_path, max_output):
     import resource
 
@@ -179,6 +199,9 @@ def _run_posix(spec, cwd, out_path, err_path, max_output):
     wall_hit = False
     status = None
     usage = None
+    own_cmdline = _read_file_bytes("/proc/%d/cmdline" % os.getpid())
+    peak_rss_kb = 0
+    exec_seen = False
     while True:
         try:
             wpid, st, ru = os.wait4(pid, os.WNOHANG)
@@ -189,6 +212,18 @@ def _run_posix(spec, cwd, out_path, err_path, max_output):
         if wpid == pid:
             status, usage = st, ru
             break
+        # Sample the child's own high-water RSS once it has exec'd the
+        # submission.  wait4's ru_maxrss also includes the forked python
+        # runner's copy-on-write baseline (the sandbox batch runner holds the
+        # whole manifest in memory), so it can be wildly inflated.
+        if not exec_seen and own_cmdline:
+            child_cmdline = _read_file_bytes("/proc/%d/cmdline" % pid)
+            if child_cmdline and child_cmdline != own_cmdline:
+                exec_seen = True
+        if exec_seen:
+            kb = _vmhwm_kb(pid)
+            if kb > peak_rss_kb:
+                peak_rss_kb = kb
         if wall_limit and time.monotonic() - start > float(wall_limit):
             wall_hit = True
             try:
@@ -203,7 +238,7 @@ def _run_posix(spec, cwd, out_path, err_path, max_output):
             except ChildProcessError:
                 status, usage = 0, None
             break
-        time.sleep(0.002)
+        time.sleep(0 if time.monotonic() - start < 0.02 else 0.002)
 
     # Reap any descendants left in the program's process group.
     try:
@@ -224,6 +259,8 @@ def _run_posix(spec, cwd, out_path, err_path, max_output):
     if usage is not None:
         cpu = float(usage.ru_utime) + float(usage.ru_stime)
         max_rss_kb = int(usage.ru_maxrss)
+        if peak_rss_kb:
+            max_rss_kb = peak_rss_kb
         if sys.platform == "darwin":
             max_rss_kb = max_rss_kb // 1024  # macOS reports bytes
     else:
