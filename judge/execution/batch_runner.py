@@ -33,11 +33,11 @@ def main() -> int:
     import runner  # the single-run helper, copied next to this file
 
     results = []
+    tmpdir = tempfile.mkdtemp(prefix="wykoj-run-")
+    out_path = os.path.join(tmpdir, "stdout")
+    err_path = os.path.join(tmpdir, "stderr")
+    stdin_path = os.path.join(tmpdir, "stdin")
     for text in inputs:
-        tmpdir = tempfile.mkdtemp(prefix="wykoj-run-")
-        out_path = os.path.join(tmpdir, "stdout")
-        err_path = os.path.join(tmpdir, "stderr")
-        stdin_path = os.path.join(tmpdir, "stdin")
         try:
             with open(stdin_path, "w", encoding="utf-8") as f:
                 f.write(text)
@@ -58,9 +58,8 @@ def main() -> int:
                 "truncated": False,
                 "message": "batch runner error: %s: %s" % (type(exc).__name__, exc),
             }
-        finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
         results.append(payload)
+    shutil.rmtree(tmpdir, ignore_errors=True)
 
     sys.stdout.write(json.dumps(results))
     sys.stdout.flush()

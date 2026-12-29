@@ -320,6 +320,7 @@ def _judge_batch(
     run_args: List[str],
 ):
     """Run every case of one subtask in one backend round trip."""
+    batch_started = time.perf_counter()
     inputs = []
     for test_case in cases:
         case_input = test_case.input
@@ -332,6 +333,12 @@ def _judge_batch(
         inputs,
         task_info.time_limit,
         task_info.memory_limit,
+    )
+    logger.info(
+        "batch: subtask %s, %d test cases in %.2fs",
+        cases[0].subtask if cases else "?",
+        len(cases),
+        time.perf_counter() - batch_started,
     )
     if len(runs) != len(cases):
         logger.error(

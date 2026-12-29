@@ -46,7 +46,7 @@ COMPILE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _TOOLCHAIN_CACHE: Dict[str, Dict[str, str]] = {}
 # Test cases run per sandbox command.  Bounded so one long subtask cannot
 # exceed the function wall-clock limit in a single unkillable round trip.
-BATCH_CHUNK = 32
+BATCH_CHUNK = 64
 
 
 class VercelSandboxBackend(Backend):
