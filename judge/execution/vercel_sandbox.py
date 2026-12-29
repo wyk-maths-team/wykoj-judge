@@ -131,12 +131,18 @@ class VercelSandboxBackend(Backend):
 
     def close(self) -> None:
         ctx, self._ctx = self._ctx, None
-        self._box = None
+        box, self._box = self._box, None
         if ctx is None:
             return
         started = time.perf_counter()
         try:
-            ctx.__exit__(None, None, None)
+            if box is not None:
+                # destroy() stops the sandbox and deletes it in one request;
+                # the managed context's __exit__ would stop first (a second
+                # round trip that doubles the teardown time).
+                box.destroy(delete_orphan_snapshots=True)
+            else:
+                ctx.__exit__(None, None, None)
         except Exception as exc:  # pragma: no cover - network/SDK dependent
             raise JudgeCleanupError(f"failed to clean up sandbox: {exc}")
         logger.info("sandbox close took %.2fs", time.perf_counter() - started)
