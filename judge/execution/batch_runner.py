@@ -26,11 +26,23 @@ def main() -> int:
     with open(sys.argv[1], encoding="utf-8") as f:
         manifest = json.load(f)
     inputs = manifest.pop("inputs", [])
+    files = manifest.pop("files", {}) or {}
     max_output = int(manifest.get("max_output") or 4 * 1024 * 1024)
     cwd = manifest.get("cwd")
 
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import runner  # the single-run helper, copied next to this file
+
+    # Deferred sources (Python needs no compile step) and the working
+    # directory they live in arrive with the manifest, not on their own.
+    if cwd:
+        os.makedirs(cwd, exist_ok=True)
+    for path, text in files.items():
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
 
     results = []
     tmpdir = tempfile.mkdtemp(prefix="wykoj-run-")

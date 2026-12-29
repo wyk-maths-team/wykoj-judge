@@ -136,7 +136,7 @@ class VercelSandboxBackend(Backend):
             return
         started = time.perf_counter()
         try:
-            if box is not None:
+            if box is not None and hasattr(box, "destroy"):
                 # destroy() stops the sandbox and deletes it in one request;
                 # the managed context's __exit__ would stop first (a second
                 # round trip that doubles the teardown time).
@@ -190,21 +190,30 @@ class VercelSandboxBackend(Backend):
             raise CompilerUnavailableError("the sandbox is not running")
 
         box.workdir = box.workdir or posixpath.join(ROOT, f"box{box.id}")
-        self._box.fs.mkdir(box.workdir, recursive=True)
-        box.meta["created"] = True
-
         names: List[str] = []
+        pending: Dict[str, str] = {}
         for src in source_files:
             path = posixpath.join(box.workdir, f"{base_name}_{src.filename}.{ext}")
-            self._box.fs.write_text(path, src.code)
             names.append(path)
+            pending[path] = src.code
 
         if language == Language.py:
             if len(names) > 1:
                 raise NotImplementedError("Python does not support non-batch tasks")
             if not self._python:
                 raise CompilerUnavailableError("no Python interpreter in the sandbox")
+            # Python has no compile step, so the source can travel with the
+            # first run's manifest: one upload less per submission.
+            box.meta["pending_files"] = pending
+            box.meta["created"] = True
             return [self._python, names[0]]
+
+        # Compiled languages need the source on disk before the compile command.
+        self._box.fs.mkdir(box.workdir, recursive=True)
+        box.meta["created"] = True
+        with self._box.fs.batch() as files:
+            for path, code in pending.items():
+                files.write_text(path, code)
 
         compiler = self._sandbox_compiler(language)
         if compiler is None:
@@ -273,7 +282,13 @@ class VercelSandboxBackend(Backend):
         # "process ended", so submissions saw an empty stdin.  Put the input
         # in a file inside the sandbox and let runner.py redirect from it.
         stdin_path = posixpath.join(box.workdir, "stdin.txt")
-        self._box.fs.write_text(stdin_path, stdin_text)
+        pending = box.meta.pop("pending_files", None)
+        if pending:
+            self._box.fs.mkdir(box.workdir, recursive=True)
+        with self._box.fs.batch() as files:
+            for path, code in (pending or {}).items():
+                files.write_text(path, code)
+            files.write_text(stdin_path, stdin_text)
         spec = json.dumps(
             {
                 "argv": list(argv),
@@ -341,6 +356,7 @@ class VercelSandboxBackend(Backend):
             ]
         wall_limit = wall_limit_for(time_limit, self.settings)
         manifest_path = posixpath.join(box.workdir, "batch-manifest.json")
+        pending = box.meta.pop("pending_files", None) or {}
         self._box.fs.write_text(
             manifest_path,
             json.dumps(
@@ -354,6 +370,8 @@ class VercelSandboxBackend(Backend):
                     # The inputs travel inside the manifest: one upload for
                     # the whole chunk instead of one round trip per case.
                     "inputs": list(inputs),
+                    # Deferred Python source, written by batch_runner.
+                    "files": pending,
                 }
             ),
         )
@@ -361,7 +379,9 @@ class VercelSandboxBackend(Backend):
             proc = self._box.run_command(
                 self._python,
                 [posixpath.join(ROOT, "batch_runner.py"), manifest_path],
-                cwd=box.workdir,
+                # box.workdir may not exist yet (deferred Python source);
+                # batch_runner creates it from the manifest.
+                cwd=ROOT,
                 env={"PATH": COMPILE_PATH},
                 capture_output=True,
                 kill_after=wall_limit * len(inputs) + 30.0,

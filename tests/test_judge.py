@@ -583,6 +583,21 @@ def test_sandbox_backend_flow(tmp: Path, cases: Path):
         def write_text(self, path, text):
             state["files"][path] = text
 
+        def batch(self, **kwargs):
+            outer = self
+
+            class _Batch:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def write_text(self, path, text):
+                    outer.write_text(path, text)
+
+            return _Batch()
+
     class FakeCompleted:
         def __init__(self, returncode=0, stdout=b"", stderr=b""):
             self.returncode = returncode
@@ -592,6 +607,10 @@ def test_sandbox_backend_flow(tmp: Path, cases: Path):
     class FakeBox:
         def __init__(self):
             self.fs = FakeFS()
+
+        def destroy(self, **kwargs):
+            state["closed"] = True
+            return self
 
         def run_command(self, command, args=None, *, cwd=None, env=None, input=None,
                         capture_output=True, kill_after=None, check=False, **kwargs):
