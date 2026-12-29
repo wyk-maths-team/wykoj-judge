@@ -332,7 +332,7 @@ class TestCaseStore:
         self,
         task_id: str,
         names: Iterable[str],
-        workers: int = 8,
+        workers: int = 24,
         max_bytes: int = 200 * 1024 * 1024,
     ) -> int:
         """Download the given test-case files in parallel (remote mode only)."""

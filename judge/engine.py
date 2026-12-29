@@ -282,7 +282,22 @@ def _evaluate_batched(
     """
     results: List[TestCaseResult] = []
     skipped_subtasks = set()
-    for subtask, cases in TestCaseManager.iter_subtask_cases(task_info, store):
+    groups = list(TestCaseManager.iter_subtask_cases(task_info, store))
+    if not reverse_dependencies:
+        # Nothing can be skipped, so the whole task goes in one batch.
+        cases = [test_case for _, group in groups for test_case in group]
+        if not cases:
+            return []
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            required = _required_case_budget(task_info, False, settings)
+            if remaining < required:
+                raise JudgeDeadlineExceeded()
+        outcome = _judge_batch(
+            cases, task_info, backend, submission_box, run_args
+        )
+        return outcome
+    for subtask, cases in groups:
         if subtask in skipped_subtasks:
             for tc in cases:
                 results.append(

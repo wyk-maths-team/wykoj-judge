@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import posixpath
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -76,6 +77,7 @@ class VercelSandboxBackend(Backend):
     # -- sandbox lifecycle -------------------------------------------------
 
     def _start(self) -> None:
+        started = time.perf_counter()
         kwargs = {"network_policy": self._NetworkPolicy.deny_all()}
         if self.settings.vercel_sandbox_snapshot_id:
             kwargs["source"] = self._SnapshotSource(
@@ -92,9 +94,11 @@ class VercelSandboxBackend(Backend):
         self._box = self._ctx.__enter__()
         self._box.fs.mkdir(ROOT, recursive=True)
         runner_src = Path(RUNNER_PATH).read_text(encoding="utf-8")
-        self._box.fs.write_text(posixpath.join(ROOT, "runner.py"), runner_src)
         batch_src = Path(BATCH_RUNNER_PATH).read_text(encoding="utf-8")
-        self._box.fs.write_text(posixpath.join(ROOT, "batch_runner.py"), batch_src)
+        # One archive upload instead of a round trip per file.
+        with self._box.fs.batch() as files:
+            files.write_text(posixpath.join(ROOT, "runner.py"), runner_src)
+            files.write_text(posixpath.join(ROOT, "batch_runner.py"), batch_src)
 
         cache_key = (
             self.settings.vercel_sandbox_snapshot_id
@@ -123,16 +127,19 @@ class VercelSandboxBackend(Backend):
             except Exception as exc:  # pragma: no cover - network/SDK dependent
                 logger.warning("sandbox toolchain probe failed: %s", exc)
         self._python = self._found.get("python3") or self._found.get("python")
+        logger.info("sandbox start took %.2fs", time.perf_counter() - started)
 
     def close(self) -> None:
         ctx, self._ctx = self._ctx, None
         self._box = None
         if ctx is None:
             return
+        started = time.perf_counter()
         try:
             ctx.__exit__(None, None, None)
         except Exception as exc:  # pragma: no cover - network/SDK dependent
             raise JudgeCleanupError(f"failed to clean up sandbox: {exc}")
+        logger.info("sandbox close took %.2fs", time.perf_counter() - started)
 
     # -- boxes -------------------------------------------------------------
 
