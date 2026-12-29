@@ -118,6 +118,9 @@ class VercelSandboxBackend(Backend):
 
     def _start(self) -> None:
         started = time.perf_counter()
+        created_at = started
+        setup_done = started
+        probe_done = started
         kwargs = {"network_policy": self._NetworkPolicy.deny_all()}
         # The default sandbox has 2 vCPUs; double it when the SDK allows so
         # compilation and running have more headroom (override with the env).
@@ -140,6 +143,7 @@ class VercelSandboxBackend(Backend):
 
         self._ctx = self._sandbox_sync.create_sandbox(**kwargs)
         self._box = self._ctx.__enter__()
+        created_at = time.perf_counter()
         self._box.fs.mkdir(ROOT, recursive=True)
         runner_src = Path(RUNNER_PATH).read_text(encoding="utf-8")
         batch_src = Path(BATCH_RUNNER_PATH).read_text(encoding="utf-8")
@@ -147,6 +151,7 @@ class VercelSandboxBackend(Backend):
         with self._box.fs.batch() as files:
             files.write_text(posixpath.join(ROOT, "runner.py"), runner_src)
             files.write_text(posixpath.join(ROOT, "batch_runner.py"), batch_src)
+        setup_done = time.perf_counter()
 
         cache_key = (
             self.settings.vercel_sandbox_snapshot_id
@@ -175,7 +180,14 @@ class VercelSandboxBackend(Backend):
             except Exception as exc:  # pragma: no cover - network/SDK dependent
                 logger.warning("sandbox toolchain probe failed: %s", exc)
         self._python = self._found.get("python3") or self._found.get("python")
-        logger.info("sandbox start took %.2fs", time.perf_counter() - started)
+        probe_done = time.perf_counter()
+        logger.info(
+            "sandbox start took %.2fs (create %.2fs, files %.2fs, probe %.2fs)",
+            probe_done - started,
+            created_at - started,
+            setup_done - created_at,
+            probe_done - setup_done,
+        )
 
     def close(self) -> None:
         ctx, self._ctx = self._ctx, None
@@ -257,11 +269,13 @@ class VercelSandboxBackend(Backend):
             return [self._python, names[0]]
 
         # Compiled languages need the source on disk before the compile command.
+        upload_started = time.perf_counter()
         self._box.fs.mkdir(box.workdir, recursive=True)
         box.meta["created"] = True
         with self._box.fs.batch() as files:
             for path, code in pending.items():
                 files.write_text(path, code)
+        upload_done = time.perf_counter()
 
         compiler = self._sandbox_compiler(language)
         if compiler is None:
@@ -300,6 +314,13 @@ class VercelSandboxBackend(Backend):
             )
         except Exception as exc:
             raise CompilerUnavailableError(f"compiler could not run: {exc}")
+        compile_done = time.perf_counter()
+        logger.info(
+            "sandbox compile took %.2fs (upload %.2fs, compiler %.2fs)",
+            compile_done - upload_started,
+            upload_done - upload_started,
+            compile_done - upload_done,
+        )
 
         if proc.returncode != 0:
             stderr = (proc.stderr or b"").decode("utf-8", "replace")
