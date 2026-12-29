@@ -259,14 +259,41 @@ class VercelSandboxBackend(Backend):
                 break
             if backend._revive():
                 return backend
-            backend._destroy()
+            try:
+                backend._destroy()
+            except Exception as exc:  # pragma: no cover - already expired
+                logger.info("could not destroy an expired sandbox: %s", exc)
         return cls(settings)
 
     def _revive(self) -> bool:
-        """Reuse check: the sandbox must still answer, and gets a new lease."""
+        """Reuse check without extending the lease.
+
+        A parked sandbox is reused only while enough of its creation-time
+        budget is left, so a sandbox never outlives its original time limit
+        and no lease accumulates across submissions.
+        """
         if self._box is None:
             return False
         started = time.perf_counter()
+        try:
+            created = float(self._box.created_at or 0)
+            limit = self._box.execution_time_limit
+            limit_s = (
+                limit.total_seconds()
+                if hasattr(limit, "total_seconds")
+                else float(limit or 0)
+            )
+            if created and limit_s:
+                created_s = created / 1000.0 if created > 1e11 else created
+                remaining = created_s + limit_s - time.time()
+                if remaining < 90.0:
+                    logger.info(
+                        "idle sandbox has %.0fs left; creating a fresh one",
+                        remaining,
+                    )
+                    return False
+        except Exception:  # pragma: no cover - attribute shape may vary
+            pass
         try:
             self._box.run_command(
                 "sh", ["-c", "true"], capture_output=True, kill_after=10
@@ -274,13 +301,6 @@ class VercelSandboxBackend(Backend):
         except Exception as exc:  # pragma: no cover - lifecycle dependent
             logger.info("idle sandbox is gone: %s", exc)
             return False
-        try:
-            timeout = self.settings.vercel_sandbox_timeout or (
-                self.settings.max_job_seconds + 90.0
-            )
-            self._box.extend_execution_time_limit(float(timeout))
-        except Exception:  # pragma: no cover - best effort
-            logger.warning("could not extend the sandbox time limit")
         logger.info("sandbox reopen took %.2fs", time.perf_counter() - started)
         return True
 
