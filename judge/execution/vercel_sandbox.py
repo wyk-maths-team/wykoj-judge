@@ -515,7 +515,14 @@ class VercelSandboxBackend(Backend):
         wall_limit = wall_limit_for(time_limit, self.settings)
         manifest_path = posixpath.join(box.workdir, "batch-manifest.json")
         pending = box.meta.pop("pending_files", None) or {}
-        payload = json.dumps(
+        prep_started = time.perf_counter()
+        # header JSON on one line, then the inputs as raw UTF-8 bytes.
+        # Keeping 30 MB of numeric test data out of a JSON string array
+        # avoids both escaping it here and json.loads-ing it in the sandbox
+        # (an 8-chunk C2655 run spent ~1 s per chunk on that).
+        encoded = [text.encode("utf-8") for text in inputs]
+        body = b"".join(encoded)
+        header = json.dumps(
             {
                 "argv": list(argv),
                 "cwd": box.workdir,
@@ -523,16 +530,20 @@ class VercelSandboxBackend(Backend):
                 "memory_limit_mb": memory_limit,
                 "wall_limit": wall_limit,
                 "max_output": self.settings.max_output_bytes,
-                # The inputs travel inside the manifest: one upload for
-                # the whole chunk instead of one round trip per case.
-                "inputs": list(inputs),
+                "sizes": [len(part) for part in encoded],
                 # Deferred Python source, written by batch_runner.
                 "files": pending,
             }
         ).encode("utf-8")
+        payload = header + b"\n" + body
         # gzip: numeric test data compresses several times over and the
         # archive upload is byte-for-byte.
         blob = gzip.compress(payload, compresslevel=1)
+        logger.info(
+            "batch prepare: %d cases, json+gzip %.2fs",
+            len(inputs),
+            time.perf_counter() - prep_started,
+        )
         manifest_started = time.perf_counter()
         self._box.fs.write_bytes(manifest_path, blob)
         logger.info(

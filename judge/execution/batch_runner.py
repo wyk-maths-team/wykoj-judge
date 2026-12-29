@@ -29,8 +29,19 @@ def main() -> int:
     if raw[:2] == b"\x1f\x8b":
         # The judge gzips the manifest: test inputs can be hundreds of MB.
         raw = gzip.decompress(raw)
-    manifest = json.loads(raw)
-    inputs = manifest.pop("inputs", [])
+    # A one-line JSON header followed by the inputs as raw UTF-8 bytes (or the
+    # older form with an "inputs" list).
+    header, _sep, body = raw.partition(b"\n")
+    manifest = json.loads(header)
+    sizes = manifest.pop("sizes", None)
+    if sizes is None:
+        inputs = manifest.pop("inputs", [])
+    else:
+        inputs = []
+        pos = 0
+        for size in sizes:
+            inputs.append(body[pos:pos + size].decode("utf-8", "replace"))
+            pos += size
     files = manifest.pop("files", {}) or {}
     max_output = int(manifest.get("max_output") or 32 * 1024 * 1024)
     cwd = manifest.get("cwd")
