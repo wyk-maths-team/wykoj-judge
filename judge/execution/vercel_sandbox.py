@@ -156,6 +156,11 @@ class VercelSandboxBackend(Backend):
             self.settings.max_job_seconds + 90.0
         )
         kwargs["execution_time_limit"] = float(timeout)
+        region = os.environ.get("VERCEL_SANDBOX_REGION")
+        if region:
+            # Keep the sandbox in the function's region: every API round trip
+            # (create, fs batch, command, destroy) is one network hop.
+            kwargs["region"] = region
 
         self._ctx = self._sandbox_sync.create_sandbox(**kwargs)
         self._box = self._ctx.__enter__()
@@ -180,16 +185,30 @@ class VercelSandboxBackend(Backend):
             or ""
         )
         cached = _TOOLCHAIN_CACHE.get(cache_key)
-        preset = os.environ.get("VERCEL_SANDBOX_TOOLCHAIN")
+        preset = (os.environ.get("VERCEL_SANDBOX_TOOLCHAIN") or "").strip()
         if preset:
             # Baked into the snapshot: skip the probe round trip entirely.
-            try:
-                parsed = json.loads(preset)
-                if isinstance(parsed, dict) and parsed:
-                    self._found = {str(k): str(v) for k, v in parsed.items()}
-                    _TOOLCHAIN_CACHE[cache_key] = dict(self._found)
-            except ValueError:
-                logger.warning("VERCEL_SANDBOX_TOOLCHAIN is not valid JSON")
+            # Accepts JSON or the quote-free "name=/path;name=/path" form
+            # (shell quoting of JSON values is easy to mangle).
+            parsed = None
+            if preset.startswith("{"):
+                try:
+                    parsed = json.loads(preset)
+                except ValueError:
+                    parsed = None
+            if not isinstance(parsed, dict) or not parsed:
+                pairs = {}
+                for item in preset.replace(",", ";").split(";"):
+                    if "=" in item:
+                        key, value = item.split("=", 1)
+                        if key.strip() and value.strip():
+                            pairs[key.strip()] = value.strip()
+                parsed = pairs
+            if parsed:
+                self._found = {str(k): str(v) for k, v in parsed.items()}
+                _TOOLCHAIN_CACHE[cache_key] = dict(self._found)
+            else:
+                logger.warning("VERCEL_SANDBOX_TOOLCHAIN is not a usable tool list")
         if self._found:
             pass
         elif cached is not None:
