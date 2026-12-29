@@ -60,6 +60,44 @@ def result_from_payload(payload: dict) -> ExecutionResult:
     )
 
 
+def _parse_packed(
+    header_line: bytes, body: bytes, stderr_bytes: bytes, expected: int
+) -> List[ExecutionResult]:
+    """Decode the packed batch format: metadata line + raw output bytes."""
+    try:
+        header = json.loads(header_line.decode("utf-8", "replace"))
+    except ValueError:
+        header = None
+    items = header.get("results") if isinstance(header, dict) else None
+    if not isinstance(items, list) or (expected and len(items) != expected):
+        tail = body[-400:].decode("utf-8", "replace")
+        return [
+            ExecutionResult(status="XX", message="invalid batch runner output: " + tail)
+            for _ in range(max(1, expected))
+        ]
+    results: List[ExecutionResult] = []
+    pos = 0
+    for item in items:
+        out_len = int(item.get("out_len") or 0)
+        err_len = int(item.get("err_len") or 0)
+        out = body[pos:pos + out_len].decode("utf-8", "replace")
+        pos += out_len
+        err = body[pos:pos + err_len].decode("utf-8", "replace")
+        pos += err_len
+        results.append(
+            ExecutionResult(
+                status=str(item.get("status") or "XX"),
+                time=float(item.get("time") or 0.0),
+                max_rss_kb=int(item.get("max_rss_kb") or 0),
+                stdout=out,
+                stderr=err,
+                exit_code=int(item.get("exit_code") or 0),
+                message=str(item.get("message") or ""),
+            )
+        )
+    return results
+
+
 def parse_runner_results(
     stdout_bytes: bytes, stderr_bytes: bytes = b"", expected: int = 0
 ) -> List[ExecutionResult]:
@@ -68,7 +106,11 @@ def parse_runner_results(
     Returns one XX result per expected case when the array is missing or
     malformed, so a broken batch never looks like a wrong answer.
     """
-    text = (stdout_bytes or b"").decode("utf-8", "replace").strip()
+    raw = stdout_bytes or b""
+    header_line, sep, body = raw.partition(b"\n")
+    if sep and header_line.startswith(b'{"packed"'):
+        return _parse_packed(header_line, body, stderr_bytes, expected)
+    text = raw.decode("utf-8", "replace").strip()
     failed = [
         ExecutionResult(
             status="XX",

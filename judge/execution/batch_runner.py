@@ -12,6 +12,7 @@ JSON array, in input order.  Exactly the same per-case limits apply (CPU,
 address space, output size, wall clock).
 """
 
+import base64
 import gzip
 import json
 import os
@@ -107,8 +108,37 @@ def main() -> int:
     _mark("run", run_started)
 
     dump_started = time.perf_counter()
-    sys.stdout.write(json.dumps(results))
-    sys.stdout.flush()
+    # Packed output: one JSON line of per-case metadata, then the raw
+    # stdout/stderr bytes.  Base64 in a JSON array cost ~0.4 s per chunk.
+    metas = []
+    parts = []
+    for payload in results:
+        try:
+            out = base64.b64decode(payload.get("stdout") or "")
+            err = base64.b64decode(payload.get("stderr") or "")
+        except Exception:
+            out, err = b"", b""
+        metas.append(
+            {
+                "status": payload.get("status") or "XX",
+                "time": payload.get("time") or 0.0,
+                "max_rss_kb": payload.get("max_rss_kb") or 0,
+                "exit_code": payload.get("exit_code") or 0,
+                "truncated": bool(payload.get("truncated")),
+                "message": payload.get("message") or "",
+                "out_len": len(out),
+                "err_len": len(err),
+            }
+        )
+        parts.append(out)
+        parts.append(err)
+    sys.stdout.buffer.write(
+        json.dumps({"packed": 1, "results": metas}).encode("utf-8")
+    )
+    sys.stdout.buffer.write(b"\n")
+    for part in parts:
+        sys.stdout.buffer.write(part)
+    sys.stdout.buffer.flush()
     _mark("dumps", dump_started)
     return 0
 
