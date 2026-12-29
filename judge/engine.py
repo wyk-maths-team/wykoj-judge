@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -58,6 +59,59 @@ def _required_case_budget(task_info, has_batch_grader: bool, settings: Settings)
     return max(1.0, submission)
 
 
+class _Prefetch:
+    """Handle for a test-case warm-up running on a background thread."""
+
+    def __init__(self, thread: threading.Thread, outcome: dict):
+        self._thread = thread
+        self._outcome = outcome
+
+    def wait(self) -> None:
+        self._thread.join()
+        exc = self._outcome.get("error")
+        if exc is None:
+            return
+        if isinstance(exc, TestCasesNotFound):
+            raise exc
+        logger.warning("test-case prefetch failed: %s", exc)
+
+
+def _wanted_test_files(task_info, store) -> List[str]:
+    names = store.list_files(task_info.task_id)
+    wanted = [name for name in names if _TEST_FILE_RE.match(name)]
+    if task_info.grader:
+        wanted = [name for name in wanted if name.endswith(".in")]
+    return wanted
+
+
+def _prefetch_test_cases(task_info, store) -> None:
+    prefetch = getattr(store, "prefetch", None)
+    if prefetch is None:
+        return
+    prefetch(task_info.task_id, _wanted_test_files(task_info, store))
+
+
+def start_prefetch(judge_request: JudgeRequest, store) -> Optional[_Prefetch]:
+    """Warm the test-case cache while the execution backend starts up.
+
+    The per-file downloads are latency-bound; running them on a background
+    thread overlaps them with sandbox creation and compilation.
+    """
+    if getattr(store, "prefetch", None) is None:
+        return None
+    outcome: dict = {}
+
+    def run() -> None:
+        try:
+            _prefetch_test_cases(judge_request.task_info, store)
+        except BaseException as exc:
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, name="test-case-prefetch", daemon=True)
+    thread.start()
+    return _Prefetch(thread, outcome)
+
+
 def evaluate(
     judge_request: JudgeRequest,
     backend: Backend,
@@ -65,9 +119,12 @@ def evaluate(
     deadline: Optional[float] = None,
     store: Optional[TestCaseStore] = None,
     on_progress=None,
+    prefetch: Optional[_Prefetch] = None,
 ) -> Union[Verdict, List[TestCaseResult]]:
     try:
-        return _evaluate(judge_request, backend, settings, deadline, store, on_progress)
+        return _evaluate(
+            judge_request, backend, settings, deadline, store, on_progress, prefetch
+        )
     except JudgeDeadlineExceeded:
         logger.error("judging exceeded the time budget; reporting System Error")
         return Verdict.SE
@@ -86,6 +143,7 @@ def _evaluate(
     deadline: Optional[float],
     store: Optional[TestCaseStore],
     on_progress=None,
+    prefetch: Optional[_Prefetch] = None,
 ) -> Union[Verdict, List[TestCaseResult]]:
     start_time = time.perf_counter()
     task_info = judge_request.task_info
@@ -169,16 +227,13 @@ def _evaluate(
     test_case_results: List[TestCaseResult] = []
     store = store or TestCaseStore(settings)
 
-    # Per-file GitHub downloads are latency-bound: prefetch this task's test
-    # files in parallel instead of one by one inside the judging loop.
-    prefetch = getattr(store, "prefetch", None)
+    # Per-file GitHub downloads are latency-bound: the warm-up usually ran on
+    # a background thread while the sandbox was starting; otherwise do it here.
     if prefetch is not None:
+        prefetch.wait()
+    else:
         try:
-            names = store.list_files(task_info.task_id)
-            wanted = [name for name in names if _TEST_FILE_RE.match(name)]
-            if task_info.grader:
-                wanted = [name for name in wanted if name.endswith(".in")]
-            prefetch(task_info.task_id, wanted)
+            _prefetch_test_cases(task_info, store)
         except TestCasesNotFound:
             raise
         except Exception as exc:  # pragma: no cover - network dependent

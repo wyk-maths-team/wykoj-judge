@@ -6,6 +6,10 @@ checkout, and the test-cases repository can be several gigabytes, so files are
 fetched per task from the GitHub API on demand and cached under the OS temp
 directory.  Only files that are actually needed are downloaded: a directory
 listing first, then each input/output file lazily.
+
+Fetches are latency-bound: keep-alive connections, an in-memory copy of the
+listing and of recently read files, and a private on-disk cache make repeated
+reads (and repeated submissions on a warm instance) free.
 """
 
 from __future__ import annotations
@@ -15,10 +19,12 @@ import logging
 import os
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Iterable, Optional, Set, Tuple
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from .settings import REPO_ROOT, Settings, get_settings
 
@@ -27,6 +33,11 @@ logger = logging.getLogger(__name__)
 GITHUB_API = "https://api.github.com"
 LISTING_FILE = "_listing.json"
 MAX_FILE_BYTES = 256 * 1024 * 1024  # sanity cap for one test-case file
+
+# In-memory copies.  Test-case files are tiny (a few hundred bytes each), so a
+# modest cap keeps a warm process serving every repeat read without disk I/O.
+MAX_CACHED_FILE_BYTES = 4 * 1024 * 1024
+MAX_CACHED_TOTAL_BYTES = 256 * 1024 * 1024
 
 _generation = 0
 _generation_lock = threading.Lock()
@@ -104,8 +115,34 @@ class TestCaseStore:
         self._lock = threading.Lock()
         self._file_locks: Dict[str, threading.Lock] = {}
         self._local_dir = self.settings.test_cases_dir or str(REPO_ROOT / "test_cases")
+        # Per-thread keep-alive session: one TLS handshake per worker instead
+        # of one per downloaded file.
+        self._tls = threading.local()
+        # Task id -> listing (validated like the on-disk copy).
+        self._meta_mem: Dict[str, dict] = {}
+        # (task id, file name) -> (sha, text), LRU bounded by bytes.
+        self._content: "OrderedDict[Tuple[str, str], Tuple[str, str]]" = OrderedDict()
+        self._content_bytes = 0
+        self._content_lock = threading.Lock()
+        self._prepared_dirs: Set[str] = set()
 
     # -- helpers -----------------------------------------------------------
+
+    def _http(self) -> requests.Session:
+        session = getattr(self._tls, "session", None)
+        if session is None:
+            session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+            self._tls.session = session
+        return session
+
+    def _ensure_private(self, path: str) -> None:
+        if path in self._prepared_dirs:
+            return
+        _ensure_private_dir(path)
+        self._prepared_dirs.add(path)
 
     def _repo(self) -> Optional[Tuple[str, str]]:
         if not self.settings.test_cases_github:
@@ -146,10 +183,9 @@ class TestCaseStore:
         except (OSError, ValueError):
             return None
 
-    @staticmethod
-    def _write_meta(path: str, meta: dict) -> None:
-        _ensure_private_dir(os.path.dirname(path))
-        tmp = path + ".tmp"
+    def _write_meta(self, path: str, meta: dict) -> None:
+        self._ensure_private(os.path.dirname(path))
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(meta, f)
         os.replace(tmp, path)
@@ -162,10 +198,47 @@ class TestCaseStore:
                 self._file_locks[key] = lock
             return lock
 
+    # -- in-memory content cache -------------------------------------------
+
+    def _cached_content(self, task_id: str, name: str, sha: str) -> Optional[str]:
+        if not sha:
+            return None
+        key = (task_id, name)
+        with self._content_lock:
+            entry = self._content.get(key)
+            if entry is None or entry[0] != sha:
+                return None
+            self._content.move_to_end(key)
+            return entry[1]
+
+    def _store_content(self, task_id: str, name: str, sha: str, text: str) -> None:
+        if not sha or len(text) > MAX_CACHED_FILE_BYTES:
+            return
+        key = (task_id, name)
+        with self._content_lock:
+            old = self._content.pop(key, None)
+            if old is not None:
+                self._content_bytes -= len(old[1])
+            self._content[key] = (sha, text)
+            self._content_bytes += len(text)
+            while self._content and self._content_bytes > MAX_CACHED_TOTAL_BYTES:
+                _, (_, evicted) = self._content.popitem(last=False)
+                self._content_bytes -= len(evicted)
+
     # -- GitHub listing ----------------------------------------------------
 
+    @staticmethod
+    def _valid_meta(meta: Optional[dict], ttl: int, ref: str) -> Optional[dict]:
+        if not isinstance(meta, dict):
+            return None
+        if meta.get("generation") != _generation or meta.get("ref") != ref:
+            return None
+        if ttl > 0 and time.time() - float(meta.get("fetched_at", 0)) >= ttl:
+            return None
+        return meta
+
     def _listing(self, task_id: str) -> Optional[dict]:
-        """Directory listing of a task on GitHub, cached to the work directory.
+        """Directory listing of a task on GitHub, cached in memory and on disk.
 
         Returns None when the task directory does not exist in the repository.
         """
@@ -178,60 +251,72 @@ class TestCaseStore:
         ref = self.settings.test_cases_ref or ""
 
         with self._lock:
-            meta = self._read_meta(meta_path)
-            now = time.time()
-            if (
-                meta is not None
-                and meta.get("generation") == _generation
-                and meta.get("ref") == ref
-                and (ttl <= 0 or now - float(meta.get("fetched_at", 0)) < ttl)
-            ):
-                return meta
+            cached = self._valid_meta(self._meta_mem.get(task_id), ttl, ref)
+        if cached is not None:
+            return cached
 
-            url = f"{GITHUB_API}/repos/{owner}/{repo_name}/contents/{task_id}"
-            params = {"ref": ref} if ref else None
-            try:
-                response = requests.get(
-                    url,
-                    headers=self._headers("application/vnd.github+json"),
-                    params=params,
-                    timeout=(10, 60),
-                )
-            except requests.RequestException as exc:
-                raise TestCaseSyncError(f"could not list {task_id}: {exc}") from exc
-            if response.status_code == 404:
-                return None
-            if response.status_code != 200:
-                raise TestCaseSyncError(
-                    f"GitHub API returned HTTP {response.status_code} listing {task_id}"
-                )
-            try:
-                entries = response.json()
-            except ValueError as exc:
-                raise TestCaseSyncError(f"invalid listing for {task_id}: {exc}") from exc
-            if not isinstance(entries, list):
-                return None
+        # One task at a time: the network round trip must not hold self._lock.
+        with self._file_lock(f"listing/{task_id}"):
+            with self._lock:
+                cached = self._valid_meta(self._meta_mem.get(task_id), ttl, ref)
+            if cached is not None:
+                return cached
 
-            files = {}
-            dirs = []
-            for entry in entries:
-                if entry.get("type") == "file":
-                    files[entry["name"]] = {
-                        "sha": entry.get("sha"),
-                        "size": entry.get("size"),
-                        "url": entry.get("download_url"),
-                    }
-                elif entry.get("type") == "dir":
-                    dirs.append(entry.get("name"))
-            meta = {
-                "fetched_at": now,
-                "ref": ref,
-                "generation": _generation,
-                "files": files,
-                "dirs": dirs,
-            }
-            self._write_meta(meta_path, meta)
+            meta = self._valid_meta(self._read_meta(meta_path), ttl, ref)
+            if meta is None:
+                meta = self._fetch_listing(task_id, owner, repo_name, ref)
+                if meta is None:
+                    return None
+                self._write_meta(meta_path, meta)
+            with self._lock:
+                self._meta_mem[task_id] = meta
             return meta
+
+    def _fetch_listing(
+        self, task_id: str, owner: str, repo_name: str, ref: str
+    ) -> Optional[dict]:
+        url = f"{GITHUB_API}/repos/{owner}/{repo_name}/contents/{task_id}"
+        params = {"ref": ref} if ref else None
+        try:
+            response = self._http().get(
+                url,
+                headers=self._headers("application/vnd.github+json"),
+                params=params,
+                timeout=(10, 60),
+            )
+        except requests.RequestException as exc:
+            raise TestCaseSyncError(f"could not list {task_id}: {exc}") from exc
+        if response.status_code == 404:
+            return None
+        if response.status_code != 200:
+            raise TestCaseSyncError(
+                f"GitHub API returned HTTP {response.status_code} listing {task_id}"
+            )
+        try:
+            entries = response.json()
+        except ValueError as exc:
+            raise TestCaseSyncError(f"invalid listing for {task_id}: {exc}") from exc
+        if not isinstance(entries, list):
+            return None
+
+        files = {}
+        dirs = []
+        for entry in entries:
+            if entry.get("type") == "file":
+                files[entry["name"]] = {
+                    "sha": entry.get("sha"),
+                    "size": entry.get("size"),
+                    "url": entry.get("download_url"),
+                }
+            elif entry.get("type") == "dir":
+                dirs.append(entry.get("name"))
+        return {
+            "fetched_at": time.time(),
+            "ref": ref,
+            "generation": _generation,
+            "files": files,
+            "dirs": dirs,
+        }
 
     # -- public API --------------------------------------------------------
 
@@ -294,6 +379,10 @@ class TestCaseStore:
         sha_path = path + ".sha"
 
         with self._file_lock(f"{task_id}/{name}"):
+            cached = self._cached_content(task_id, name, sha)
+            if cached is not None:
+                return cached
+
             if os.path.isfile(path) and sha:
                 try:
                     with open(sha_path, "r", encoding="utf-8") as f:
@@ -302,13 +391,15 @@ class TestCaseStore:
                     recorded = None
                 if recorded == sha:
                     with open(path, encoding="utf-8", errors="replace") as f:
-                        return f.read()
+                        text = f.read()
+                    self._store_content(task_id, name, sha, text)
+                    return text
 
             url = entry.get("url")
             if not url:
                 raise TestCasesNotFound(f"{task_id}/{name} has no download URL")
             try:
-                response = requests.get(
+                response = self._http().get(
                     url, headers=self._headers("*/*"), timeout=(10, 120)
                 )
             except requests.RequestException as exc:
@@ -318,7 +409,7 @@ class TestCaseStore:
                     f"GitHub returned HTTP {response.status_code} for {task_id}/{name}"
                 )
             data = response.content
-            _ensure_private_dir(task_cache)
+            self._ensure_private(task_cache)
             tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
             with open(tmp, "wb") as f:
                 f.write(data)
@@ -326,7 +417,9 @@ class TestCaseStore:
             if sha:
                 with open(sha_path, "w", encoding="utf-8") as f:
                     f.write(sha)
-            return data.decode("utf-8", "replace")
+            text = data.decode("utf-8", "replace")
+            self._store_content(task_id, name, sha, text)
+            return text
 
     def prefetch(
         self,

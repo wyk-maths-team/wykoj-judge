@@ -6,7 +6,7 @@ import logging
 import time
 from typing import List, Optional, Union
 
-from .engine import evaluate
+from .engine import evaluate, start_prefetch
 from .execution import make_backend
 from .models import JudgeRequest, TestCaseResult
 from .reporting import make_session, report_outcome, report_progress, summarize
@@ -59,7 +59,11 @@ def run_submission(
             judge_request, done, total, settings, session=progress_state["session"]
         )
 
+    store = store or _default_store(settings)
     try:
+        # The test-case downloads are latency-bound; start them before the
+        # execution backend so they overlap with sandbox creation and compile.
+        prefetch = start_prefetch(judge_request, store)
         backend = make_backend(settings, slot=slot)
         with backend:
             outcome = evaluate(
@@ -67,8 +71,9 @@ def run_submission(
                 backend,
                 settings,
                 deadline=deadline,
-                store=store or _default_store(settings),
+                store=store,
                 on_progress=on_progress,
+                prefetch=prefetch,
             )
     except Exception:
         logger.exception(
